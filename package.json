@@ -1,0 +1,13 @@
+{
+  "name": "olink-dl",
+  "version": "1.0.0",
+  "private": true,
+  "description": "多连接并发下载器",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

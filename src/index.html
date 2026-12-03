@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>olink-dl</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<div class="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" class="logo" aria-hidden="true">
+        <path d="M12 3v10m0 0 4-4m-4 4-4-4" fill="none" stroke="currentColor" stroke-width="2"
+              stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none"
+              stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+      <div class="brand-txt">
+        <h1>olink-dl</h1>
+        <span>多连接并发下载器</span>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span class="badge" id="engineBadge">就绪</span>
+    </div>
+  </header>
+
+  <section class="card">
+    <label class="lbl" for="url">文件链接</label>
+    <div class="url-row">
+      <input id="url" type="text" spellcheck="false"
+             placeholder="粘贴网盘页面链接或直链，例如 https://host:5245/ty1/file.iso" />
+      <button id="probeBtn" class="btn ghost">解析</button>
+      <button id="startBtn" class="btn primary">开始下载</button>
+    </div>
+    <div class="hint" id="hint">支持 OpenList / DogList 页面链接，会自动转换成真实直链。</div>
+
+    <div class="file-info hidden" id="fileInfo">
+      <div class="fi-name" id="fiName">—</div>
+      <div class="fi-meta">
+        <span id="fiSize">—</span>
+        <span class="dot"></span>
+        <span id="fiHost">—</span>
+        <span class="dot"></span>
+        <span id="fiRange">—</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" id="settingsCard">
+    <div class="grid">
+      <div class="field">
+        <label class="lbl" for="outPath">保存到</label>
+        <div class="inline">
+          <input id="outPath" type="text" spellcheck="false" />
+          <button class="btn ghost small" id="pickDir">浏览</button>
+        </div>
+      </div>
+      <div class="field">
+        <label class="lbl" for="conns">并发连接数</label>
+        <div class="conns-row">
+          <input id="conns" type="range" min="1" max="64" step="1" value="24" />
+          <input id="connsNum" type="number" min="1" max="64" value="24" />
+        </div>
+        <div class="hint tiny">单连接被限速时，提高并发可成倍提速；被服务器拒绝就调低。</div>
+      </div>
+      <div class="field">
+        <label class="lbl" for="chunk">分段大小</label>
+        <select id="chunk">
+          <option value="0" selected>自动（推荐）</option>
+          <option value="1048576">1 MiB</option>
+          <option value="4194304">4 MiB</option>
+          <option value="8388608">8 MiB</option>
+          <option value="16777216">16 MiB</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="lbl">选项</label>
+        <div class="checks">
+          <label class="chk"><input type="checkbox" id="verify" checked /> 完成后抽样校验</label>
+          <label class="chk"><input type="checkbox" id="insecure" checked /> 忽略证书错误</label>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card progress-card hidden" id="progressCard">
+    <div class="pg-head">
+      <div class="pg-title" id="pgTitle">下载中</div>
+      <div class="pg-pct" id="pgPct">0%</div>
+    </div>
+    <div class="bar"><div class="bar-fill" id="barFill"></div></div>
+    <div class="stats">
+      <div class="stat"><span class="k">已下载</span><span class="v" id="stBytes">0 B</span></div>
+      <div class="stat"><span class="k">速度</span><span class="v" id="stSpeed">0 B/s</span></div>
+      <div class="stat"><span class="k">剩余时间</span><span class="v" id="stEta">--</span></div>
+      <div class="stat"><span class="k">活跃连接</span><span class="v" id="stConns">0</span></div>
+      <div class="stat"><span class="k">错误</span><span class="v" id="stErr">0</span></div>
+    </div>
+    <canvas id="spark" height="72"></canvas>
+    <div class="actions">
+      <button class="btn danger" id="cancelBtn">取消</button>
+      <button class="btn primary hidden" id="openBtn">打开所在文件夹</button>
+    </div>
+    <div class="log" id="log"></div>
+  </section>
+
+  <footer class="foot">
+    <span>断点续传 · 签名过期自动刷新 · 单连接限速绕过</span>
+    <span id="ver">v1.0.0</span>
+  </footer>
+</div>
+<script src="main.js"></script>
+</body>
+</html>

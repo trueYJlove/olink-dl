@@ -1,0 +1,29 @@
+# ---- Node ----
+node_modules/
+npm-debug.log*
+pnpm-debug.log*
+yarn-error.log*
+
+# ---- Rust / Tauri ----
+src-tauri/target/
+src-tauri/gen/schemas/
+!src-tauri/gen/schemas/.gitkeep
+
+# ---- 构建产物 ----
+*.exe
+*.msi
+*.dll
+*.pdb
+bundle/
+
+# ---- IDE / 系统 ----
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# ---- 下载状态 ----
+*.olinkstate
+*.olinkstate.tmp

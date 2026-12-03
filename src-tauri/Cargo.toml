@@ -1,0 +1,30 @@
+[package]
+name = "olink-dl"
+version = "1.0.0"
+description = "多连接并发下载器"
+edition = "2021"
+
+[[bin]]
+name = "olink-dl"
+path = "src/main.rs"
+
+[lib]
+name = "olink_dl_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
