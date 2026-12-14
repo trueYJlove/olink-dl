@@ -1,19 +1,16 @@
-//! 多连接分段下载引擎：持久连接、断点续传、签名刷新、进度事件。
+//! 下载协调器：有界分段、可取消校验与最终发布。只有协调线程发送事件、更新断点。
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use crate::net::{Interrupt, Response, Stream};
+use crate::output::{Block, Output, Writer, MAX_BLOCKS};
+use crate::source::Source;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use serde::{Deserialize, Serialize};
-
-use crate::net::{HttpClient, Stream};
-use crate::source::{ArcSource, Direct, Info};
-
-pub const VERSION: &str = "1.0.0";
+use url::Url;
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Progress {
@@ -29,6 +26,7 @@ pub struct Progress {
 #[derive(Serialize, Clone, Debug)]
 pub struct Finished {
     pub ok: bool,
+    pub cancelled: bool,
     pub path: String,
     pub message: String,
     pub elapsed: f64,
@@ -36,629 +34,453 @@ pub struct Finished {
     pub errors: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize, Default)]
-struct StateFile {
-    size: u64,
-    done: Vec<(u64, u64)>,
+// 取消请求与最终发布必须只能有一方胜出，不能在已承诺取消后再发布。
+const RUNNING: u8 = 0;
+const CANCELLED: u8 = 1;
+const FAILED: u8 = 2;
+const PUBLISHING: u8 = 3;
+#[derive(Default)]
+pub struct Control {
+    phase: AtomicU8,
+    retries: AtomicU32,
+    pub interrupt: Arc<Interrupt>,
 }
-
-fn state_path(out: &str) -> String {
-    format!("{out}.olinkstate")
-}
-
-fn load_state(out: &str, size: u64) -> Vec<(u64, u64)> {
-    let txt = match std::fs::read_to_string(state_path(out)) {
-        Ok(t) => t,
-        Err(_) => return Vec::new(),
-    };
-    match serde_json::from_str::<StateFile>(&txt) {
-        Ok(st) if st.size == size => st.done,
-        _ => Vec::new(),
+impl Control {
+    fn transition(&self, next: u8) -> bool {
+        let changed = self
+            .phase
+            .compare_exchange(RUNNING, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if changed && matches!(next, CANCELLED | FAILED) {
+            self.interrupt.stop();
+        }
+        changed
     }
-}
-
-fn save_state(out: &str, size: u64, done: &[(u64, u64)]) {
-    let payload = serde_json::json!({
-        "size": size,
-        "done": done,
-        "tool": format!("olink-dl {VERSION}"),
-        "updated": std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-    });
-    let p = state_path(out);
-    let tmp = format!("{p}.tmp");
-    if let Ok(s) = serde_json::to_string(&payload) {
-        if std::fs::write(&tmp, s).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
+    pub fn cancel(&self) -> bool {
+        self.transition(CANCELLED)
+    }
+    pub fn cancelled(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == CANCELLED
+    }
+    pub fn check(&self) -> Result<(), String> {
+        match self.phase.load(Ordering::Acquire) {
+            RUNNING => Ok(()),
+            CANCELLED => Err("已取消".into()),
+            _ => Err("下载已停止".into()),
         }
     }
 }
 
-fn drop_state(out: &str) {
-    let _ = std::fs::remove_file(state_path(out));
-    let _ = std::fs::remove_file(format!("{}.tmp", state_path(out)));
-}
-
-fn merge(mut r: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    if r.is_empty() {
-        return r;
-    }
-    r.sort();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(r.len());
-    for (a, b) in r {
-        match out.last_mut() {
-            Some(last) if a <= last.1.saturating_add(1) => {
-                if b > last.1 {
-                    last.1 = b;
-                }
-            }
-            _ => out.push((a, b)),
-        }
-    }
-    out
-}
-
-fn subtract(whole: &[(u64, u64)], cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    let cut = merge(cut.to_vec());
-    let mut out = Vec::new();
-    for &(a, b) in whole {
-        let mut cur = a;
-        for &(ca, cb) in &cut {
-            if cb < cur {
-                continue;
-            }
-            if ca > b {
-                break;
-            }
-            if ca > cur {
-                out.push((cur, ca - 1));
-            }
-            cur = cb.saturating_add(1);
-            if cur > b {
-                break;
-            }
-        }
-        if cur <= b {
-            out.push((cur, b));
-        }
-    }
-    out
-}
-
-/// 一条可复用多个 Range 请求的持久连接。
-struct Conn {
-    stream: Option<Stream>,
-    generation: u64,
-}
-
-impl Conn {
-    fn new() -> Self {
-        Self {
-            stream: None,
-            generation: u64::MAX,
-        }
-    }
-
-    fn close(&mut self) {
-        self.stream = None;
-    }
-
-    fn get_range(
-        &mut self,
-        client: &HttpClient,
-        src: &ArcSource,
-        start: u64,
-        end: u64,
-        cancelled: &AtomicBool,
-    ) -> Result<Vec<u8>, String> {
-        let want = (end - start + 1) as usize;
-        let mut last = String::new();
-        for attempt in 0..8u32 {
-            if cancelled.load(Ordering::Relaxed) {
-                return Err("已取消".into());
-            }
-            let (gen, direct, _) = src.snapshot();
-            let direct: Direct = match direct {
-                Some(d) => d,
-                None => return Err("直链不可用".into()),
-            };
-            if self.stream.is_none() || self.generation != gen {
-                self.close();
-                match client.connect(&direct.host, direct.port, direct.tls) {
-                    Ok(s) => {
-                        self.stream = Some(s);
-                        self.generation = gen;
-                    }
-                    Err(e) => {
-                        last = e;
-                        thread::sleep(Duration::from_millis(300 * (attempt as u64 + 1)));
-                        continue;
-                    }
-                }
-            }
-            let stream = self.stream.take().unwrap();
-            let range = format!("bytes={start}-{end}");
-            match client.request(stream, &direct.host, &direct.pathq, &[("Range", range.as_str())]) {
-                Ok(resp) => {
-                    if resp.status == 401 || resp.status == 403 {
-                        last = format!("HTTP {}", resp.status);
-                        let _ = src.refresh(gen);
-                        thread::sleep(Duration::from_millis(600));
-                        continue;
-                    }
-                    if resp.status != 200 && resp.status != 206 {
-                        last = format!("HTTP {}", resp.status);
-                        thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
-                        continue;
-                    }
-                    let mut resp = resp;
-                    if resp.status == 200 && start > 0 {
-                        // 服务端忽略 Range：跳过前缀
-                        let mut skip = start;
-                        let buf = std::mem::take(&mut resp.buffered);
-                        let mut buf = buf;
-                        while skip > 0 {
-                            if !buf.is_empty() {
-                                let take = (skip as usize).min(buf.len());
-                                buf.drain(..take);
-                                skip -= take as u64;
-                                continue;
-                            }
-                            let mut tmp = vec![0u8; 65536.min(skip as usize).max(1)];
-                            match resp.stream.read(&mut tmp) {
-                                Ok(0) => return Err("跳读时连接中断".into()),
-                                Ok(n) => skip -= n as u64,
-                                Err(e) => return Err(format!("跳读失败: {e}")),
-                            }
-                        }
-                        resp.buffered = buf;
-                    }
-                    let mut data = Vec::with_capacity(want);
-                    data.extend_from_slice(&resp.buffered);
-                    while data.len() < want {
-                        let mut tmp = vec![0u8; (want - data.len()).min(256 * 1024)];
-                        match resp.stream.read(&mut tmp) {
-                            Ok(0) => break,
-                            Ok(n) => data.extend_from_slice(&tmp[..n]),
-                            Err(e) => {
-                                last = format!("读取中断: {e}");
-                                break;
-                            }
-                        }
-                    }
-                    if data.len() < want {
-                        if last.is_empty() {
-                            last = format!("短读 {}/{}", data.len(), want);
-                        }
-                        thread::sleep(Duration::from_millis(400));
-                        continue;
-                    }
-                    data.truncate(want);
-                    // 连接仍可用则保留复用
-                    self.stream = Some(resp.stream);
-                    return Ok(data);
-                }
-                Err(e) => {
-                    last = e;
-                }
-            }
-            self.close();
-            thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
-        }
-        Err(format!("区间 {start}-{end} 失败：{last}"))
-    }
-}
-
-pub struct Engine {
-    pub src: ArcSource,
-    pub out_path: String,
-    pub conns: u32,
-    pub chunk: u64,
-    pub client: HttpClient,
-    pub cancelled: Arc<AtomicBool>,
-    pub downloaded: Arc<AtomicU64>,
-    pub errors: Arc<Mutex<Vec<String>>>,
-    pub verify: bool,
-}
-
-impl Engine {
-    /// 按文件大小和并发数挑选分段大小：块数控制在并发数的 2~3 倍。
-    pub fn auto_chunk(size: u64, conns: u32) -> u64 {
-        if size == 0 {
-            return 4 * 1024 * 1024;
-        }
-        let target = size / ((conns.max(1) as u64) * 3);
-        let clamped = target.clamp(1024 * 1024, 16 * 1024 * 1024);
-        (clamped / (256 * 1024)).max(1) * 256 * 1024
-    }
-
-    pub fn start(
-        self,
-        tx: Sender<Progress>,
-        done_tx: Sender<Finished>,
-    ) -> Receiver<Finished> {
-        let (_, rx) = channel();
-        let info: Info = self.src.info().expect("缺少文件信息");
-        let size = info.size;
-        let size_cap = info.size;
-        let chunk = if self.chunk == 0 {
-            Self::auto_chunk(size, self.conns)
-        } else {
-            self.chunk
-        };
-        let out = self.out_path.clone();
-        let conns = self.conns.max(1);
-        let client = self.client.clone();
-        let src = self.src.clone();
-        let cancelled = self.cancelled.clone();
-        let downloaded = self.downloaded.clone();
-        let errors = self.errors.clone();
-        let verify = self.verify;
-
-        thread::spawn(move || {
-            let t0 = Instant::now();
-            let result = run_inner(
-                src,
-                &out,
-                size_cap,
-                conns,
-                chunk,
-                client,
-                cancelled.clone(),
-                downloaded.clone(),
-                errors.clone(),
-                verify,
-                tx.clone(),
-            );
-            let errs = errors.lock().map(|g| g.clone()).unwrap_or_default();
-            let elapsed = t0.elapsed().as_secs_f64();
-            let bytes = downloaded.load(Ordering::Relaxed);
-            let fin = match result {
-                Ok(true) => Finished {
-                    ok: true,
-                    path: out.clone(),
-                    message: format!("完成，校验通过"),
-                    elapsed,
-                    avg_speed: bytes as f64 / elapsed.max(0.001),
-                    errors: errs,
-                },
-                Ok(false) => Finished {
-                    ok: false,
-                    path: out.clone(),
-                    message: "未完成，可重新开始续传".into(),
-                    elapsed,
-                    avg_speed: bytes as f64 / elapsed.max(0.001),
-                    errors: errs,
-                },
-                Err(e) => Finished {
-                    ok: false,
-                    path: out.clone(),
-                    message: e,
-                    elapsed,
-                    avg_speed: 0.0,
-                    errors: errs,
-                },
-            };
-            let _ = done_tx.send(fin);
-        });
-
-        rx
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_inner(
-    src: ArcSource,
-    out: &str,
-    size: u64,
-    conns: u32,
-    chunk: u64,
-    client: HttpClient,
-    cancelled: Arc<AtomicBool>,
-    downloaded: Arc<AtomicU64>,
-    errors: Arc<Mutex<Vec<String>>>,
-    verify: bool,
-    tx: Sender<Progress>,
-) -> Result<bool, String> {
-    let info = src.info().ok_or("缺少文件信息")?;
-
-    // 准备文件与断点
-    let file_ok = std::fs::metadata(out)
-        .map(|m| m.len() == size)
-        .unwrap_or(false);
-    let existing = if file_ok {
-        merge(load_state(out, size))
-    } else {
-        Vec::new()
-    };
-    if !file_ok {
-        let f = File::create(out).map_err(|e| format!("无法创建文件: {e}"))?;
-        f.set_len(size).map_err(|e| format!("无法预分配: {e}"))?;
-        drop_state(out);
-    }
-    let covered: u64 = existing.iter().map(|&(a, b)| b - a + 1).sum();
-    downloaded.store(covered, Ordering::Relaxed);
-
-    if size == 0 {
-        drop_state(out);
-        return Ok(true);
-    }
-
-    if !info.ranged {
-        return stream_download(&src, out, size, &client, &cancelled, &downloaded, &tx, verify);
-    }
-
-    let mut tasks: Vec<(u64, u64)> = Vec::new();
-    for (a, b) in subtract(&[(0, size - 1)], &existing) {
-        let mut pos = a;
-        while pos <= b {
-            tasks.push((pos, (pos + chunk - 1).min(b)));
-            pos += chunk;
-        }
-    }
-    // 打散顺序，让各连接落在文件不同区域
-    if tasks.len() > 1 {
-        let mut seed = 0x9E3779B97F4A7C15u64;
-        for i in (1..tasks.len()).rev() {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let j = (seed as usize) % (i + 1);
-            tasks.swap(i, j);
-        }
-    }
-
-    let total_tasks = tasks.len();
-    let queue = Arc::new(Mutex::new(tasks));
-    let done_ranges = Arc::new(Mutex::new(existing));
-    let active = Arc::new(AtomicU64::new(0));
-    let t_start = Instant::now();
-    let bytes0 = covered;
-
-    let mut handles = Vec::new();
-    for _ in 0..(conns as usize).min(total_tasks.max(1)) {
-        let queue = queue.clone();
-        let done_ranges = done_ranges.clone();
-        let src = src.clone();
-        let client = client.clone();
-        let out = out.to_string();
-        let cancelled = cancelled.clone();
-        let downloaded = downloaded.clone();
-        let errors = errors.clone();
-        let active = active.clone();
-        handles.push(thread::spawn(move || {
-            let mut conn = Conn::new();
-            let mut fh = match OpenOptions::new().write(true).open(&out) {
-                Ok(f) => f,
-                Err(e) => {
-                    errors.lock().unwrap().push(format!("打开文件失败: {e}"));
-                    return;
-                }
-            };
-            loop {
-                if cancelled.load(Ordering::Relaxed) {
-                    break;
-                }
-                let task = {
-                    let mut q = queue.lock().unwrap();
-                    if q.is_empty() {
-                        None
-                    } else {
-                        Some(q.remove(0))
-                    }
-                };
-                let (start, end) = match task {
-                    Some(t) => t,
-                    None => break,
-                };
-                active.fetch_add(1, Ordering::Relaxed);
-                let res = conn.get_range(&client, &src, start, end, &cancelled);
-                active.fetch_sub(1, Ordering::Relaxed);
-                match res {
-                    Ok(data) => {
-                        if let Err(e) = fh.seek(SeekFrom::Start(start)).and_then(|_| fh.write_all(&data)) {
-                            errors.lock().unwrap().push(format!("写盘失败: {e}"));
-                            break;
-                        }
-                        let _ = fh.flush();
-                        downloaded.fetch_add(data.len() as u64, Ordering::Relaxed);
-                        done_ranges.lock().unwrap().push((start, end));
-                    }
-                    Err(e) => {
-                        if e == "已取消" {
-                            break;
-                        }
-                        errors.lock().unwrap().push(e);
-                        {
-                            let mut q = queue.lock().unwrap();
-                            q.push((start, end));
-                        }
-                        thread::sleep(Duration::from_millis(800));
-                    }
-                }
-            }
-            conn.close();
-        }));
-    }
-
-    // 进度上报
-    let mut last_save = Instant::now();
-    let mut samples: Vec<(Instant, u64)> = Vec::new();
-    loop {
-        let alive = handles.iter().any(|h| !h.is_finished());
-        let cur = downloaded.load(Ordering::Relaxed);
-        samples.push((Instant::now(), cur));
-        let cutoff = Instant::now() - Duration::from_secs(6);
-        while samples.len() > 2 && samples[0].0 < cutoff {
-            samples.remove(0);
-        }
-        let (t_old, b_old) = samples[0];
-        let dt = Instant::now().duration_since(t_old).as_secs_f64();
-        let speed = if dt > 0.4 {
-            (cur.saturating_sub(b_old)) as f64 / dt
-        } else {
-            (cur.saturating_sub(bytes0)) as f64 / t_start.elapsed().as_secs_f64().max(0.001)
-        };
-        let eta = if speed > 1024.0 {
-            (size.saturating_sub(cur)) as f64 / speed
-        } else {
-            0.0
-        };
-        let errn = errors.lock().map(|g| g.len()).unwrap_or(0) as u32;
-        let _ = tx.send(Progress {
-            downloaded: cur,
-            total: size,
-            speed,
-            conns: active.load(Ordering::Relaxed) as u32,
-            errors: errn,
-            eta,
-            state: if cancelled.load(Ordering::Relaxed) {
-                "cancelled".into()
-            } else if alive {
-                "downloading".into()
-            } else {
-                "finishing".into()
-            },
-        });
-        if last_save.elapsed() > Duration::from_secs(4) {
-            let snap = done_ranges.lock().unwrap().clone();
-            save_state(out, size, &merge(snap));
-            last_save = Instant::now();
-        }
-        if !alive {
-            break;
-        }
-        thread::sleep(Duration::from_millis(400));
-    }
-    for h in handles {
-        let _ = h.join();
-    }
-
-    let snap = merge(done_ranges.lock().unwrap().clone());
-    save_state(out, size, &snap);
-    let covered: u64 = snap.iter().map(|&(a, b)| b - a + 1).sum();
-    if covered < size {
-        return Ok(false);
-    }
-    drop_state(out);
-    if verify {
-        verify_sample(&src, out, size, &client, &tx)?;
-    }
-    Ok(true)
-}
-
-fn stream_download(
-    src: &ArcSource,
-    out: &str,
-    size: u64,
-    client: &HttpClient,
-    cancelled: &AtomicBool,
-    downloaded: &AtomicU64,
-    tx: &Sender<Progress>,
-    verify: bool,
-) -> Result<bool, String> {
-    let (_, direct, _) = src.snapshot();
-    let direct = direct.ok_or("直链不可用")?;
-    let stream = client.connect(&direct.host, direct.port, direct.tls)?;
-    let mut resp = client.request(stream, &direct.host, &direct.pathq, &[])?;
-    if resp.status != 200 {
-        return Err(format!("HTTP {}", resp.status));
-    }
-    let mut fh = File::create(out).map_err(|e| format!("无法写入: {e}"))?;
-    let mut got: u64 = 0;
-    let t0 = Instant::now();
-    let mut buf = std::mem::take(&mut resp.buffered);
-    loop {
-        if cancelled.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        if buf.is_empty() {
-            let mut tmp = vec![0u8; 256 * 1024];
-            match resp.stream.read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                Err(e) => return Err(format!("读取失败: {e}")),
-            }
-        }
-        fh.write_all(&buf).map_err(|e| format!("写盘失败: {e}"))?;
-        got += buf.len() as u64;
-        buf.clear();
-        downloaded.store(got, Ordering::Relaxed);
-        let _ = tx.send(Progress {
-            downloaded: got,
-            total: size,
-            speed: got as f64 / t0.elapsed().as_secs_f64().max(0.001),
-            conns: 1,
-            errors: 0,
-            eta: 0.0,
-            state: "downloading".into(),
-        });
-    }
-    fh.flush().ok();
-    if got < size {
-        return Ok(false);
-    }
-    if verify {
-        verify_sample(src, out, size, client, tx)?;
-    }
-    Ok(true)
-}
-
-/// 抽样回读：重新请求几个区块，与本地文件比对。
-fn verify_sample(
-    src: &ArcSource,
-    out: &str,
-    size: u64,
-    client: &HttpClient,
-    tx: &Sender<Progress>,
-) -> Result<(), String> {
-    let n = if size < 64 * 1024 * 1024 { 3 } else { 5 };
-    let block: u64 = 64 * 1024;
-    let mut fh = File::open(out).map_err(|e| format!("校验时无法读取文件: {e}"))?;
-    let mut conn = Conn::new();
-    let never = AtomicBool::new(false);
-    let mut bad = 0;
-    for i in 1..=n {
-        let centre = (size / (n + 1)) * i;
-        let start = centre.saturating_sub(block);
-        let end = (start + block * 2 - 1).min(size - 1);
-        if start >= size {
-            continue;
-        }
-        match conn.get_range(client, src, start, end, &never) {
-            Ok(mut remote) => {
-                let mut local = vec![0u8; remote.len()];
-                fh.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
-                let mut read = 0;
-                while read < local.len() {
-                    match fh.read(&mut local[read..]) {
-                        Ok(0) => break,
-                        Ok(n) => read += n,
-                        Err(e) => return Err(format!("校验读取失败: {e}")),
-                    }
-                }
-                if local != remote {
-                    bad += 1;
-                }
-                remote.clear();
-            }
-            Err(_) => continue,
-        }
-        let _ = tx.send(Progress {
-            downloaded: size,
-            total: size,
-            speed: 0.0,
-            conns: 0,
-            errors: 0,
-            eta: 0.0,
-            state: format!("verifying {i}/{n}"),
-        });
-    }
-    if bad > 0 {
-        return Err(format!("校验失败：{bad} 个抽样块与服务器不一致"));
+const MIB: u64 = 1024 * 1024;
+pub fn validate_options(conns: u32, chunk: u64) -> Result<(), String> {
+    if !(1..=64).contains(&conns) || (chunk != 0 && !(MIB..=16 * MIB).contains(&chunk)) {
+        return Err("连接数须为 1–64，分段大小须为自动或 1–16 MiB".into());
     }
     Ok(())
 }
 
+pub struct Engine {
+    pub src: Source,
+    pub out_path: String,
+    pub conns: u32,
+    pub chunk: u64,
+    pub control: Arc<Control>,
+    pub verify: bool,
+}
+
+#[derive(Default)]
+struct Conn {
+    cached: Option<(Url, Stream)>,
+}
+
+impl Conn {
+    // 仅在读取响应体前有限重试；拒绝错误区间，不对 200 进行前缀跳读或截断。
+    fn range(&mut self, job: &Engine, a: u64, b: u64) -> Result<Response, String> {
+        let src = &job.src;
+        let tag = src.info.etag.as_deref().ok_or("分段下载缺少强 ETag")?;
+        let range = format!("bytes={a}-{b}");
+        let mut refreshed = false;
+        for attempt in 0..3 {
+            job.control.check()?;
+            if attempt > 0 {
+                job.control.retries.fetch_add(1, Ordering::Relaxed);
+            }
+            let url = src.direct();
+            let stream = match self.cached.take() {
+                Some((old, s)) if old == url => Ok(s),
+                _ => src.client.connect(&url),
+            };
+            let result = stream.and_then(|s| {
+                src.client
+                    .request(s, &url, &[("Range", &range), ("If-Match", tag)])
+            });
+            let resp = match result {
+                Ok(r) => r,
+                Err(_) if attempt < 2 => {
+                    for _ in 0..10 {
+                        job.control.check()?;
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if matches!(resp.status, 401 | 403) && !refreshed && attempt < 2 {
+                job.control.check()?;
+                src.refresh(&url)?;
+                refreshed = true;
+                continue;
+            }
+            src.info.validate(&resp, Some((a, b)))?;
+            return Ok(resp);
+        }
+        Err("分段请求重试已耗尽".into())
+    }
+
+    fn block(&mut self, job: &Engine, writer: &Writer, a: u64, b: u64) -> Result<Block, String> {
+        let url = job.src.direct();
+        let mut resp = self.range(job, a, b)?;
+        let mut hash = Sha256::new();
+        read_body(&mut resp, b - a + 1, &job.control, |offset, data| {
+            writer.write(a + offset, data, || job.control.check())?;
+            hash.update(data);
+            Ok(())
+        })?;
+        if !resp
+            .header("connection")
+            .is_some_and(|v| v.eq_ignore_ascii_case("close"))
+            && job.src.direct() == url
+        {
+            self.cached = Some((url, resp.stream));
+        }
+        Ok(Block {
+            start: a,
+            end: b,
+            sha256: format!("{:x}", hash.finalize()),
+        })
+    }
+}
+
+// 每条连接只需一个固定窗口。按声明长度结束，不等待持久连接 EOF。
+fn read_body(
+    resp: &mut Response,
+    len: u64,
+    control: &Control,
+    mut consume: impl FnMut(u64, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut read = 0;
+    let mut buf = vec![0; 64 * 1024];
+    let initial = std::mem::take(&mut resp.buffered);
+    if initial.len() as u64 > len {
+        return Err("响应超过预期长度".into());
+    }
+    if !initial.is_empty() {
+        control.check()?;
+        consume(0, &initial)?;
+        read = initial.len() as u64;
+    }
+    while read < len {
+        control.check()?;
+        let want = (len - read).min(buf.len() as u64) as usize;
+        let n = resp
+            .stream
+            .read(&mut buf[..want])
+            .map_err(|e| format!("读取中断：{e}"))?;
+        control.check()?;
+        if n == 0 {
+            return Err(format!("下载不完整：仅读取 {read}/{len} 字节"));
+        }
+        consume(read, &buf[..n])?;
+        read += n as u64;
+    }
+    Ok(())
+}
+
+/// 输入是经 Output 校验、已排序的不相交闭区间；按空洞切块，工作队列每次取出 O(1)。
+fn plan(size: u64, chunk: u64, blocks: &[Block]) -> Result<Vec<(u64, u64)>, String> {
+    let mut tasks = Vec::new();
+    let mut next = 0;
+    for (a, b) in blocks
+        .iter()
+        .map(|r| (r.start, r.end))
+        .chain([(size, size)])
+    {
+        while next < a {
+            if tasks.len() + blocks.len() >= MAX_BLOCKS {
+                return Err("分段数过多，请增大分段或使用其他下载方式".into());
+            }
+            let end = next.saturating_add(chunk).min(a) - 1;
+            tasks.push((next, end));
+            next = end + 1;
+        }
+        next = b.saturating_add(1);
+    }
+    Ok(tasks)
+}
+
+struct Meter<'a> {
+    emit: &'a mut dyn FnMut(Progress),
+    total: u64,
+    retries: &'a AtomicU32,
+    samples: std::collections::VecDeque<(Instant, u64)>,
+    last: Instant,
+    resumed: u64,
+    bytes: u64,
+}
+
+impl Meter<'_> {
+    fn update(&mut self, conns: u32, state: &str, force: bool) {
+        if !force && self.last.elapsed() < Duration::from_millis(300) {
+            return;
+        }
+        self.last = Instant::now();
+        self.samples.push_back((self.last, self.bytes));
+        while self.samples.len() > 2 && self.samples[0].0.elapsed() > Duration::from_secs(6) {
+            self.samples.pop_front();
+        }
+        let (start, old) = self.samples[0];
+        let speed = self.bytes.saturating_sub(old.max(self.resumed)) as f64
+            / start.elapsed().as_secs_f64().max(0.001);
+        (self.emit)(Progress {
+            downloaded: self.bytes,
+            total: self.total,
+            speed,
+            conns,
+            errors: self.retries.load(Ordering::Relaxed),
+            eta: if speed > 0.0 {
+                self.total.saturating_sub(self.bytes) as f64 / speed
+            } else {
+                0.0
+            },
+            state: state.into(),
+        });
+    }
+}
+
+impl Engine {
+    pub fn run(mut self, mut emit: impl FnMut(Progress)) -> Finished {
+        self.src.client.interrupt = self.control.interrupt.clone();
+        let start = Instant::now();
+        let mut meter = Meter {
+            emit: &mut emit,
+            total: self.src.info.size,
+            retries: &self.control.retries,
+            samples: std::collections::VecDeque::from([(start, 0)]),
+            last: start,
+            resumed: 0,
+            bytes: 0,
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = self.transfer(&mut meter);
+            if result.is_err() {
+                self.control.transition(FAILED);
+                meter.update(
+                    0,
+                    if self.control.cancelled() {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    },
+                    true,
+                );
+            }
+            result
+        }))
+        .unwrap_or_else(|_| Err("下载线程异常退出".into()));
+        if result.is_err() {
+            self.control.transition(FAILED);
+        }
+        let cancelled = self.control.cancelled();
+        let elapsed = start.elapsed().as_secs_f64();
+        let ok = result.is_ok();
+        let message = if cancelled {
+            "已取消，未发布目标文件".into()
+        } else {
+            result.unwrap_or_else(|e| e)
+        };
+        Finished {
+            ok,
+            cancelled,
+            path: self.out_path,
+            elapsed,
+            avg_speed: meter.bytes.saturating_sub(meter.resumed) as f64 / elapsed.max(0.001),
+            errors: if ok || cancelled {
+                vec![]
+            } else {
+                vec![message.clone()]
+            },
+            message,
+        }
+    }
+
+    fn transfer(&self, meter: &mut Meter) -> Result<String, String> {
+        validate_options(self.conns, self.chunk)?;
+        self.control.check()?;
+        let info = &self.src.info;
+        let size = info.size;
+        let chunk = if self.chunk == 0 {
+            let suggested = (size / (self.conns as u64 * 3)).clamp(MIB, 16 * MIB);
+            suggested / (MIB / 4) * (MIB / 4)
+        } else {
+            self.chunk
+        };
+        if info.ranged && size.div_ceil(chunk) > MAX_BLOCKS as u64 {
+            return Err("分段数过多，请增大分段或使用其他下载方式".into());
+        }
+        let mut output = Output::open(&self.out_path, &self.src, || self.control.check())?;
+        let message = if info.ranged {
+            self.ranges(&mut output, meter, chunk)?;
+            if self.verify {
+                self.verify_sample(&mut output, meter)?;
+                "下载完成，抽样校验通过"
+            } else {
+                "下载完成，未启用抽样校验"
+            }
+        } else {
+            self.stream(&output, meter)?;
+            "下载完成，已核对长度；不支持可靠分段，未做抽样校验"
+        };
+        self.control.check()?;
+        output.sync_before_publish()?;
+        if !self.control.transition(PUBLISHING) {
+            return Err("已停止".into());
+        }
+        output.publish()?;
+        Ok(message.into())
+    }
+
+    fn stream(&self, output: &Output, meter: &mut Meter) -> Result<(), String> {
+        self.control.check()?;
+        let src = &self.src;
+        let url = src.direct();
+        let mut resp = src.client.request(src.client.connect(&url)?, &url, &[])?;
+        src.info.validate(&resp, None)?;
+        let writer = output.writer();
+        read_body(&mut resp, src.info.size, &self.control, |offset, data| {
+            writer.write(offset, data, || self.control.check())?;
+            meter.bytes = offset + data.len() as u64;
+            meter.update(1, "downloading", false);
+            Ok(())
+        })?;
+        meter.update(0, "finishing", true);
+        Ok(())
+    }
+
+    fn ranges(&self, output: &mut Output, meter: &mut Meter, chunk: u64) -> Result<(), String> {
+        let size = self.src.info.size;
+        let tasks = plan(size, chunk, output.blocks())?;
+        meter.resumed = output.blocks().iter().map(|b| b.end - b.start + 1).sum();
+        meter.bytes = meter.resumed;
+        let workers = tasks.len().min(self.conns as usize);
+        let queue = Mutex::new(tasks.into_iter());
+        let active = AtomicU64::new(0);
+        let writer = output.writer();
+        let mut failure = None;
+        let mut updated = Instant::now();
+        let mut dirty = false;
+        thread::scope(|scope| {
+            // 接收端必须在 scope 内析构，以便协调线程异常时唤醒阻塞的发送方。
+            let (tx, rx) = mpsc::sync_channel(workers.max(1));
+            for _ in 0..workers {
+                let tx = tx.clone();
+                let (queue, active, writer) = (&queue, &active, &writer);
+                let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut conn = Conn::default();
+                    while self.control.check().is_ok() {
+                        let task = queue.lock().unwrap().next();
+                        let Some((a, b)) = task else { break };
+                        active.fetch_add(1, Ordering::Relaxed);
+                        let result = conn.block(self, writer, a, b);
+                        active.fetch_sub(1, Ordering::Relaxed);
+                        let failed = result.is_err();
+                        if tx.send(result).is_err() || failed {
+                            break;
+                        }
+                    }
+                });
+                if let Err(e) = worker {
+                    self.control.transition(FAILED);
+                    failure = Some(format!("无法启动下载线程：{e}"));
+                    break;
+                }
+            }
+            drop(tx);
+            // 断点失败也必须先等所有线程退出，然后才可交还会话。
+            loop {
+                match rx.recv_timeout(Duration::from_millis(300)) {
+                    Ok(Ok(block)) => {
+                        meter.bytes += block.end - block.start + 1;
+                        output.record(block);
+                        dirty = true;
+                    }
+                    Ok(Err(e)) => {
+                        self.control.transition(FAILED);
+                        failure.get_or_insert(e);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                meter.update(active.load(Ordering::Relaxed) as u32, "downloading", false);
+                if dirty && updated.elapsed() >= Duration::from_secs(4) && failure.is_none() {
+                    if let Err(e) = output.checkpoint() {
+                        self.control.transition(FAILED);
+                        failure = Some(e);
+                    } else {
+                        dirty = false;
+                        updated = Instant::now();
+                    }
+                }
+            }
+        });
+        if dirty {
+            output.checkpoint()?;
+        }
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        self.control.check()?;
+        if meter.bytes != size {
+            return Err("下载未完成".into());
+        }
+        meter.update(0, "finishing", true);
+        Ok(())
+    }
+
+    fn verify_sample(&self, output: &mut Output, meter: &mut Meter) -> Result<(), String> {
+        let size = self.src.info.size;
+        let window = 128 * 1024;
+        let n = if size <= window {
+            1
+        } else if size < 64 * MIB {
+            3
+        } else {
+            5
+        };
+        let mut conn = Conn::default();
+        for i in 1..=n {
+            self.control.check()?;
+            meter.update(0, &format!("verifying {i}/{n}"), true);
+            let centre = size / (n + 1) * i;
+            let a = centre
+                .saturating_sub(window / 2)
+                .min(size.saturating_sub(window));
+            let b = (a + window).min(size) - 1;
+            let mut local = vec![0; (b - a + 1) as usize];
+            output.read(a, &mut local)?;
+            let mut resp = conn
+                .range(self, a, b)
+                .map_err(|e| format!("抽样校验未完成：{e}"))?;
+            let mut matches = true;
+            read_body(&mut resp, b - a + 1, &self.control, |offset, bytes| {
+                let begin = offset as usize;
+                matches &= &local[begin..begin + bytes.len()] == bytes;
+                Ok(())
+            })?;
+            if !matches {
+                output.invalidate()?;
+                return Err("抽样校验失败，已作废断点，未发布目标文件".into());
+            }
+        }
+        Ok(())
+    }
+}

@@ -27,3 +27,5 @@ Desktop.ini
 # ---- 下载状态 ----
 *.olinkstate
 *.olinkstate.tmp
+*.olinkstate.*.tmp
+*.olinkpart

@@ -1,16 +1,21 @@
-//! 轻量 HTTP/1.1 客户端：TLS 走 rustls，支持自定义 CA 跳过校验、
+//! 轻量 HTTP/1.1 客户端：TLS 走 rustls，默认校验证书、
 //! 手动跟随 3xx、Range 请求与 keep-alive 复用。
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::sync::Arc;
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use url::{Position, Url};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme, StreamOwned};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    StreamOwned,
+};
 
-/// 接受任意证书的校验器（这类网盘多用自签证书）。
+/// 仅显式测试选项可关闭证书链/主机名校验；仍验证握手签名。
 #[derive(Debug)]
 struct NoVerify;
 
@@ -28,34 +33,36 @@ impl ServerCertVerifier for NoVerify {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::ED25519,
-        ]
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -75,37 +82,171 @@ fn base_config(insecure: bool) -> Arc<ClientConfig> {
     Arc::new(cfg)
 }
 
+/// 每个任务独立维护连接。仅流本身持有强引用，避免历史连接残留或按旧句柄误关新连接。
+#[derive(Default)]
+pub struct Interrupt {
+    stopped: AtomicBool,
+    sockets: Mutex<Vec<Weak<TcpStream>>>,
+}
+
+impl Interrupt {
+    fn check(&self) -> Result<(), String> {
+        if self.stopped.load(Ordering::Acquire) {
+            Err("网络任务已停止".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn register(&self, socket: &TcpStream) -> Result<Arc<TcpStream>, String> {
+        let owned = Arc::new(
+            socket
+                .try_clone()
+                .map_err(|e| format!("无法登记下载连接：{e}"))?,
+        );
+        let mut sockets = self.sockets.lock().unwrap();
+        // 持锁复查：停止与登记并发时，连接要么被收集，要么在开始 I/O 前退出。
+        self.check()?;
+        sockets.retain(|s| s.strong_count() > 0);
+        sockets.push(Arc::downgrade(&owned));
+        Ok(owned)
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let sockets = std::mem::take(&mut *self.sockets.lock().unwrap());
+        for socket in sockets.into_iter().filter_map(|s| s.upgrade()) {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpClient {
     timeout: Duration,
     config: Arc<ClientConfig>,
+    pub interrupt: Arc<Interrupt>,
 }
 
-pub enum Stream {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+pub struct Stream {
+    transport: Transport,
+    _interrupt_handle: Arc<TcpStream>,
+}
+
+/// 唯一持有读写权限的传输层。即使系统没有用 shutdown 唤醒等待，
+/// 每轮等待最多 100ms；有数据或写缓冲可用时立即继续，不给正常 I/O 加固定延迟。
+struct ReadySocket {
+    socket: mio::net::TcpStream,
+    poll: mio::Poll,
+    events: mio::Events,
+    interrupt: Arc<Interrupt>,
+    timeout: Duration,
+    header_started: Option<std::time::Instant>,
+}
+
+impl ReadySocket {
+    fn new(
+        socket: TcpStream,
+        interrupt: Arc<Interrupt>,
+        timeout: Duration,
+    ) -> std::io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        let mut socket = mio::net::TcpStream::from_std(socket);
+        let poll = mio::Poll::new()?;
+        poll.registry().register(
+            &mut socket,
+            mio::Token(0),
+            mio::Interest::READABLE | mio::Interest::WRITABLE,
+        )?;
+        Ok(Self {
+            socket,
+            poll,
+            events: mio::Events::with_capacity(4),
+            interrupt,
+            timeout,
+            header_started: None,
+        })
+    }
+
+    // 给 rustls 提供同步 Read/Write 语义。就绪通知也可能是虚假的，最终以实际 I/O 为准。
+    fn io(
+        &mut self,
+        mut attempt: impl FnMut(&mut mio::net::TcpStream) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        use std::io::ErrorKind;
+        // 响应头共用总时限；握手、正文和请求写入按单次 I/O 空闲时间计。
+        let start = self.header_started.unwrap_or_else(std::time::Instant::now);
+        loop {
+            if self.interrupt.stopped.load(Ordering::Acquire) {
+                return Err(ErrorKind::ConnectionAborted.into());
+            }
+            let remaining = self.timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match attempt(&mut self.socket) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+            let wait = remaining.min(Duration::from_millis(100));
+            if let Err(e) = self.poll.poll(&mut self.events, Some(wait)) {
+                if e.kind() != ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+impl Read for ReadySocket {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.io(|socket| socket.read(buf))
+    }
+}
+impl Write for ReadySocket {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.io(|socket| socket.write(buf))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+enum Transport {
+    Plain(ReadySocket),
+    Tls(Box<StreamOwned<ClientConnection, ReadySocket>>),
+}
+
+impl Stream {
+    fn socket(&mut self) -> &mut ReadySocket {
+        match &mut self.transport {
+            Transport::Plain(s) => s,
+            Transport::Tls(s) => s.get_mut(),
+        }
+    }
 }
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Stream::Plain(s) => s.read(buf),
-            Stream::Tls(s) => s.read(buf),
+        match &mut self.transport {
+            Transport::Plain(s) => s.read(buf),
+            Transport::Tls(s) => s.read(buf),
         }
     }
 }
 
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Stream::Plain(s) => s.write(buf),
-            Stream::Tls(s) => s.write(buf),
+        match &mut self.transport {
+            Transport::Plain(s) => s.write(buf),
+            Transport::Tls(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Stream::Plain(s) => s.flush(),
-            Stream::Tls(s) => s.flush(),
+        match &mut self.transport {
+            Transport::Plain(s) => s.flush(),
+            Transport::Tls(s) => s.flush(),
         }
     }
 }
@@ -119,10 +260,9 @@ pub struct Response {
 
 impl Response {
     pub fn header(&self, name: &str) -> Option<&str> {
-        let lname = name.to_ascii_lowercase();
         self.headers
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&lname))
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
 }
@@ -135,47 +275,67 @@ impl HttpClient {
         Self {
             timeout: Duration::from_secs(timeout_secs.max(5)),
             config: base_config(insecure),
+            interrupt: Arc::default(),
         }
     }
 
-    pub fn connect(&self, host: &str, port: u16, tls: bool) -> Result<Stream, String> {
-        let addr = format!("{host}:{port}");
-        let mut last = String::new();
-        for attempt in 0..6u32 {
-            match TcpStream::connect(&addr) {
-                Ok(sock) => {
-                    let _ = sock.set_read_timeout(Some(self.timeout));
-                    let _ = sock.set_write_timeout(Some(self.timeout));
-                    let _ = sock.set_nodelay(true);
-                    if !tls {
-                        return Ok(Stream::Plain(sock));
-                    }
-                    let name = ServerName::try_from(host.to_string())
-                        .map_err(|e| format!("无效主机名: {e}"))?;
-                    let conn = ClientConnection::new(self.config.clone(), name)
-                        .map_err(|e| format!("TLS 初始化失败: {e}"))?;
-                    let mut s = StreamOwned::new(conn, sock);
-                    // 触发握手
-                    match s.flush() {
-                        Ok(_) => return Ok(Stream::Tls(Box::new(s))),
-                        Err(e) => last = format!("TLS 握手失败: {e}"),
-                    }
-                }
-                Err(e) => last = format!("连接失败: {e}"),
+    pub fn connect(&self, url: &Url) -> Result<Stream, String> {
+        self.interrupt.check()?;
+        let host = url.host().ok_or("链接缺少主机名")?;
+        let host = match host {
+            url::Host::Domain(s) => s.to_string(),
+            url::Host::Ipv4(v) => v.to_string(),
+            url::Host::Ipv6(v) => v.to_string(),
+        };
+        let port = url.port_or_known_default().ok_or("链接缺少端口")?;
+        let addrs = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| format!("解析主机名失败: {e}"))?;
+        let deadline = std::time::Instant::now() + self.timeout;
+        let mut last = "地址列表为空".to_string();
+        for addr in addrs {
+            self.interrupt.check()?;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
             }
-            std::thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
+            let sock = match TcpStream::connect_timeout(&addr, remaining) {
+                Ok(s) => s,
+                Err(e) => {
+                    last = e.to_string();
+                    continue;
+                }
+            };
+            let _ = sock.set_nodelay(true);
+            let handle = self.interrupt.register(&sock)?;
+            let sock = ReadySocket::new(sock, self.interrupt.clone(), self.timeout)
+                .map_err(|e| format!("无法设置连接等待：{e}"))?;
+            if url.scheme() == "http" {
+                return Ok(Stream {
+                    transport: Transport::Plain(sock),
+                    _interrupt_handle: handle,
+                });
+            }
+            let name = ServerName::try_from(host).map_err(|_| "无效主机名")?;
+            let conn = ClientConnection::new(self.config.clone(), name)
+                .map_err(|e| format!("TLS 初始化失败: {e}"))?;
+            return Ok(Stream {
+                transport: Transport::Tls(Box::new(StreamOwned::new(conn, sock))),
+                _interrupt_handle: handle,
+            });
         }
-        Err(format!("无法连接 {addr}（{last}）"))
+        Err(format!("无法连接服务器：{last}"))
     }
 
-    /// 发送请求并读取响应头。extra 为附加头。
     pub fn request(
         &self,
         mut stream: Stream,
-        host: &str,
-        pathq: &str,
+        url: &Url,
         extra: &[(&str, &str)],
     ) -> Result<Response, String> {
+        self.interrupt.check()?;
+        let host = &url[Position::BeforeHost..Position::AfterPort];
+        let pathq = &url[Position::BeforePath..Position::AfterQuery];
         let mut req = String::new();
         req.push_str(&format!("GET {pathq} HTTP/1.1\r\n"));
         req.push_str(&format!("Host: {host}\r\n"));
@@ -184,6 +344,9 @@ impl HttpClient {
         req.push_str("Accept-Encoding: identity\r\n");
         req.push_str("Connection: keep-alive\r\n");
         for (k, v) in extra {
+            if v.chars().any(char::is_control) {
+                return Err("请求头含控制字符".into());
+            }
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         req.push_str("\r\n");
@@ -195,14 +358,26 @@ impl HttpClient {
         let mut buf = Vec::with_capacity(8192);
         let mut tmp = [0u8; 8192];
         let header_end;
+        let mut scan = 0;
+        let started = std::time::Instant::now();
+        stream.socket().header_started = Some(started);
         loop {
-            if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-                header_end = pos;
+            self.interrupt.check()?;
+            if let Some(pos) = find_subslice(&buf[scan..], b"\r\n\r\n") {
+                header_end = scan + pos;
                 break;
             }
-            let n = stream
-                .read(&mut tmp)
-                .map_err(|e| format!("读取响应头失败: {e}"))?;
+            if started.elapsed() >= self.timeout {
+                return Err("响应头超时".into());
+            }
+            scan = buf.len().saturating_sub(3);
+            let n = stream.read(&mut tmp).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    "响应头超时".to_string()
+                } else {
+                    format!("读取响应头失败: {e}")
+                }
+            })?;
             if n == 0 {
                 return Err("连接在响应头阶段被关闭".into());
             }
@@ -212,20 +387,39 @@ impl HttpClient {
             }
         }
 
+        stream.socket().header_started = None;
+        self.interrupt.check()?;
         let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
         let rest = buf[header_end + 4..].to_vec();
         let mut lines = head.split("\r\n");
         let status_line = lines.next().unwrap_or("");
-        let status = status_line
-            .split_whitespace()
-            .nth(1)
+
+        let mut words = status_line.split_ascii_whitespace();
+        if !matches!(words.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+            return Err("不支持的 HTTP 版本".into());
+        }
+        let status = words
+            .next()
+            .filter(|s| s.len() == 3)
             .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| format!("异常状态行: {status_line}"))?;
-        let mut headers = Vec::new();
+            .ok_or("异常 HTTP 状态码")?;
+        let mut headers: Vec<(String, String)> = Vec::new();
         for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            let (k, v) = line.split_once(':').ok_or("响应头格式不正确")?;
+            let k = k.trim().to_ascii_lowercase();
+            if matches!(
+                k.as_str(),
+                "content-length"
+                    | "content-range"
+                    | "content-encoding"
+                    | "transfer-encoding"
+                    | "etag"
+                    | "location"
+            ) && headers.iter().any(|(name, _)| *name == k)
+            {
+                return Err(format!("重复响应头：{k}"));
             }
+            headers.push((k, v.trim().to_string()));
         }
         Ok(Response {
             status,
@@ -243,47 +437,82 @@ pub fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// 把 Location 头解析成 (host, port, tls, pathq)，相对地址基于当前请求补全。
-pub fn parse_location(
-    base_host: &str,
-    base_tls: bool,
-    current_pathq: &str,
-    loc: &str,
-) -> Option<(String, u16, bool, String)> {
-    let scheme = if base_tls { "https" } else { "http" };
-    let absolute = if loc.starts_with("http://") || loc.starts_with("https://") {
-        loc.to_string()
-    } else if loc.starts_with("//") {
-        format!("{scheme}:{loc}")
-    } else if loc.starts_with('/') {
-        format!("{scheme}://{base_host}{loc}")
-    } else {
-        let dir = current_pathq
-            .split('?')
-            .next()
-            .unwrap_or("")
-            .rsplit_once('/')
-            .map(|(d, _)| d)
-            .unwrap_or("");
-        format!("{scheme}://{base_host}{dir}/{loc}")
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
 
-    let (scheme, rest) = absolute.split_once("://")?;
-    let tls = scheme.eq_ignore_ascii_case("https");
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let default_port = if tls { 443 } else { 80 };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-            (h.to_string(), p.parse::<u16>().ok()?)
+    #[test]
+    fn header_wait_observes_stop_even_without_socket_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/file", listener.local_addr().unwrap())).unwrap();
+        let client = HttpClient::new(false, 25);
+        let interrupt = client.interrupt.clone();
+        let stream = client.connect(&url).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = tx.send(client.request(stream, &url, &[]).is_err());
+        });
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut b = [0];
+            peer.read_exact(&mut b).unwrap();
+            request.push(b[0]);
         }
-        _ => (host_port.to_string(), default_port),
-    };
-    if host.is_empty() {
-        return None;
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Len").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        // 模拟平台未唤醒已挂起读取：只置位，不关连接，不再发送响应。
+        interrupt.stopped.store(true, Ordering::Release);
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(peer);
+        worker.join().unwrap();
+        assert_eq!(result, Ok(true));
     }
-    Some((host, port, tls, path.to_string()))
+
+    #[test]
+    fn body_wait_and_write_backpressure_observe_stop_without_shutdown() {
+        for write in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (peer, _) = listener.accept().unwrap();
+            let interrupt = Arc::new(Interrupt::default());
+            let mut io =
+                ReadySocket::new(socket, interrupt.clone(), Duration::from_secs(25)).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let result = if write {
+                    // 模拟写缓冲满：不向回环服务端持续灌入数据。
+                    io.io(|_| Err(std::io::ErrorKind::WouldBlock.into()))
+                } else {
+                    io.read(&mut [0])
+                };
+                let _ = tx.send(result.err().map(|e| e.kind()));
+            });
+            thread::sleep(Duration::from_millis(50));
+            interrupt.stopped.store(true, Ordering::Release);
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            drop(peer);
+            worker.join().unwrap();
+            assert_eq!(result, Ok(Some(std::io::ErrorKind::ConnectionAborted)));
+        }
+    }
+
+    #[test]
+    fn readiness_wakeups_do_not_reset_the_io_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let mut io = ReadySocket::new(socket, Arc::default(), Duration::from_millis(240)).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            io.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(started.elapsed() >= Duration::from_millis(240));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 }

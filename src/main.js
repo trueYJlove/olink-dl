@@ -36,6 +36,7 @@ const el = {
   stErr: $("stErr"),
   spark: $("spark"),
   lanesGrid: $("lanesGrid"),
+  lanesPanel: $("lanesPanel"),
   vizTabs: $("vizTabs"),
   curveLegend: $("curveLegend"),
   openBtn: $("openBtn"),
@@ -49,13 +50,15 @@ const el = {
 };
 
 let probed = null;
-let running = false;
+let pendingProbe = null;
+let suggestionBase = null;
+let task = null;
+let completedPath = "";
+let listenersReady = false;
+const initialHint = el.hint.textContent;
 let selectedChunk = 0;
-let activeTargetConns = 24;
 let samples = [];
-let lanes = [];
 let defaultSaveDir = "";
-let lastProbedFilename = "";
 const MAX_SAMPLES = 120;
 
 /* ---------- 工具函数 ---------- */
@@ -90,22 +93,6 @@ function joinPath(dir, name) {
   if (!dir) return name;
   const sep = dir.includes("\\") ? "\\" : "/";
   return dir.replace(/[\\/]+$/, "") + sep + name;
-}
-
-function resolveSaveDir(currentVal, fallbackDir) {
-  if (!currentVal) return fallbackDir;
-  const trimmed = currentVal.replace(/[\\/]+$/, "");
-  if (lastProbedFilename && trimmed.endsWith(lastProbedFilename)) {
-    const parent = trimmed.slice(0, trimmed.length - lastProbedFilename.length).replace(/[\\/]+$/, "");
-    return parent || fallbackDir;
-  }
-  const lastSep = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
-  const tail = lastSep >= 0 ? trimmed.slice(lastSep + 1) : trimmed;
-  const normDefault = defaultSaveDir.replace(/[\\/]+$/, "");
-  if (lastSep >= 0 && tail.includes(".") && trimmed !== normDefault) {
-    return trimmed.slice(0, lastSep);
-  }
-  return trimmed;
 }
 
 function setStatus(text, state) {
@@ -153,25 +140,26 @@ function syncConns(val) {
   el.conns.style.setProperty("--pct", `${((v - 1) / 63) * 100}%`);
   const estMiB = (v * 400) / 1024;
   el.speedEst.textContent = `按单连接限速 400 KiB/s 估算，理论峰值约 ${estMiB.toFixed(1)} MiB/s`;
-  if (!running) {
-    el.stConns.textContent = `0 / ${v}`;
-  }
+  if (!task) showConcurrency(0, v);
   el.connPresets.querySelectorAll("button").forEach((btn) => {
     btn.setAttribute("aria-pressed", String(Number(btn.dataset.conns) === v));
   });
 }
 
 el.conns.addEventListener("input", () => syncConns(Number(el.conns.value)));
-el.connsNum.addEventListener("input", () => syncConns(Number(el.connsNum.value)));
+el.connsNum.addEventListener("input", () => {
+  if (el.connsNum.value !== "") syncConns(Number(el.connsNum.value));
+});
+el.connsNum.addEventListener("change", () => syncConns(Number(el.connsNum.value || el.conns.value)));
 el.connPresets.addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-conns]");
-  if (!btn || running) return;
+  if (!btn || task) return;
   syncConns(Number(btn.dataset.conns));
 });
 
 el.chunkGroup.addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-chunk]");
-  if (!btn || running) return;
+  if (!btn || task) return;
   selectedChunk = Number(btn.dataset.chunk);
   el.chunkGroup.querySelectorAll("button").forEach((b) => {
     b.setAttribute("aria-pressed", String(b === btn));
@@ -185,14 +173,13 @@ function setVizView(view) {
   });
   if (view === "curve") {
     el.spark.classList.remove("hidden");
-    el.lanesGrid.classList.add("hidden");
+    el.lanesPanel.classList.add("hidden");
     el.curveLegend.classList.remove("hidden");
     drawSpark();
   } else {
     el.spark.classList.add("hidden");
-    el.lanesGrid.classList.remove("hidden");
+    el.lanesPanel.classList.remove("hidden");
     el.curveLegend.classList.add("hidden");
-    renderLanes();
   }
 }
 
@@ -242,7 +229,8 @@ function drawSpark() {
     ctx.fillStyle = muted;
     ctx.font = '13px "Segoe UI", "Microsoft YaHei UI", sans-serif';
     ctx.textAlign = "center";
-    ctx.fillText("启动下载后显示实时聚合吞吐曲线", w / 2, h / 2 + 4);
+    const note = samples.length ? `当前采样 ${fmtSpeed(samples[0])}` : "暂无吞吐采样";
+    ctx.fillText(note, w / 2, h / 2 + 4);
     ctx.textAlign = "left";
     return;
   }
@@ -296,240 +284,249 @@ function drawSpark() {
   ctx.fillText(`峰值 ${fmtSpeed(peak)}`, padX + 2, padY - 2);
 }
 
-/* ---------- 通道矩阵 ---------- */
-function initLanes(count) {
-  lanes = Array.from({ length: count }, (_, idx) => ({
-    id: idx + 1,
-    pct: 0,
-    speed: 0,
-    state: "idle",
-  }));
-  renderLanes();
-}
-
-function updateLanesFromProgress(p, pct) {
-  const targetCount = Math.max(1, activeTargetConns || 1);
-  if (lanes.length !== targetCount) {
-    initLanes(targetCount);
+/* ---------- 并发概览：后端只有活跃总数，不虚构单连接速度或进度 ---------- */
+function showConcurrency(active, total) {
+  const value = `${active} / ${total}`;
+  if (el.stConns.textContent === value && el.lanesGrid.childElementCount === total) return;
+  el.stConns.textContent = value;
+  if (el.lanesGrid.childElementCount !== total) {
+    el.lanesGrid.replaceChildren(...Array.from({ length: total }, () => document.createElement("span")));
   }
-  const active = Math.min(targetCount, Math.max(0, p.conns || 0));
-  const avgLaneSpeed = active > 0 ? p.speed / active : 0;
-  lanes.forEach((lane, idx) => {
-    if (idx < active && running) {
-      lane.state = "run";
-      lane.speed = avgLaneSpeed;
-      lane.pct = pct;
-    } else if (pct >= 100) {
-      lane.state = "done";
-      lane.speed = 0;
-      lane.pct = 100;
-    } else {
-      lane.state = "idle";
-      lane.speed = 0;
-    }
+  Array.from(el.lanesGrid.children).forEach((cell, i) => {
+    cell.classList.toggle("active", i < active);
   });
-  renderLanes();
 }
 
-function renderLanes() {
-  if (el.lanesGrid.classList.contains("hidden")) return;
-  if (!lanes.length) {
-    el.lanesGrid.innerHTML = `<div class="helper-note">启动任务后将按并发数展示各持久 TLS 连接的活跃状态。</div>`;
-    return;
+function syncControls() {
+  const locked = Boolean(task);
+  for (const field of [el.url, el.outPath, el.conns, el.connsNum, el.verify, el.insecure]) {
+    field.disabled = locked;
   }
-  el.lanesGrid.innerHTML = lanes.map((lane) => {
-    const kbs = lane.speed > 0 ? `${Math.round(lane.speed / 1024)}K` : "--";
-    return `
-      <div class="lane-item">
-        <div class="lane-top">
-          <span>#${String(lane.id).padStart(2, "0")}</span>
-          <span class="lane-speed">${kbs}</span>
-        </div>
-        <div class="lane-bar">
-          <div class="lane-fill ${lane.state}" style="width:${Math.min(100, lane.pct).toFixed(0)}%"></div>
-        </div>
-      </div>`;
-  }).join("");
+  for (const group of [el.connPresets, el.chunkGroup]) {
+    group.querySelectorAll("button").forEach((button) => { button.disabled = locked; });
+  }
+  el.pickDir.disabled = locked || !defaultSaveDir;
+  el.probeBtn.disabled = locked || Boolean(pendingProbe);
+  el.probeBtn.textContent = pendingProbe ? "解析中..." : "解析";
+  el.startBtn.disabled = locked || Boolean(pendingProbe) || !listenersReady;
+  el.startBtn.classList.toggle("hidden", locked);
+  el.cancelBtn.classList.toggle("hidden", !locked);
+  el.cancelBtn.disabled = !locked || task.cancelling;
+  el.openBtn.classList.toggle("hidden", !completedPath);
 }
 
-/* ---------- 锁定 / 解锁控件 ---------- */
-function setControlsLocked(locked) {
-  el.conns.disabled = locked;
-  el.connsNum.disabled = locked;
-  el.outPath.disabled = locked;
-  el.pickDir.disabled = locked;
-  el.probeBtn.disabled = locked;
-  el.connPresets.querySelectorAll("button").forEach((b) => { b.disabled = locked; });
-  el.chunkGroup.querySelectorAll("button").forEach((b) => { b.disabled = locked; });
+function errorMessage(error) {
+  return error?.message || String(error);
 }
 
 /* ---------- 解析链接 ---------- */
+// 自动建议只补全空白或以分隔符结尾的目录，不靠扩展名猜测用户输入。
+function suggestOutput() {
+  const value = el.outPath.value.trim();
+  if (!probed || (value && !/[\\/]$/.test(value))) return;
+  suggestionBase = value;
+  el.outPath.value = joinPath(value || probed.save_dir || defaultSaveDir, probed.filename);
+}
+
+function invalidateProbe() {
+  // IPC 不能撤回；旧请求后续的成功、失败以及 finally 均不得覆盖当前输入。
+  pendingProbe = null;
+  probed = null;
+  if (suggestionBase !== null) el.outPath.value = suggestionBase;
+  suggestionBase = null;
+  el.fileInfo.classList.add("hidden");
+  el.hint.textContent = initialHint;
+  setStatus("就绪");
+  syncControls();
+}
+
 async function doProbe() {
+  if (task || pendingProbe) return false;
   const url = el.url.value.trim();
+  invalidateProbe();
   if (!url) {
     el.hint.textContent = "请先粘贴文件链接。";
-    return;
+    return false;
   }
-  el.probeBtn.disabled = true;
-  el.probeBtn.textContent = "解析中...";
+  const request = { url, insecure: el.insecure.checked };
+  pendingProbe = request;
+  syncControls();
   setStatus("解析中", "run");
-  el.hint.textContent = "正在跟随跳转并探测源站分段能力...";
+  el.hint.textContent = "正在获取文件信息和分段能力...";
   try {
-    const r = await invoke("probe", { url, insecure: el.insecure.checked });
+    const r = await invoke("probe", request);
+    if (pendingProbe !== request) return false;
     probed = r;
     el.fileInfo.classList.remove("hidden");
     el.fiName.textContent = r.filename;
     el.fiSize.textContent = fmtBytes(r.size);
     el.fiHost.textContent = r.host;
-    el.fiRange.textContent = r.ranged ? "支持分段并发" : "不支持分段 (单连接)";
-
-    const currentVal = el.outPath.value.trim();
-    const saveDir = r.save_dir || r.saveDir || defaultSaveDir;
-    const baseDir = resolveSaveDir(currentVal, saveDir);
-    el.outPath.value = joinPath(baseDir, r.filename);
-    lastProbedFilename = r.filename;
-
+    el.fiRange.textContent = r.ranged ? "支持分段并发" : "单连接";
+    suggestOutput();
     el.hint.textContent = r.ranged
-      ? `解析完成：共 ${fmtBytes(r.size)}，支持多连接分段并发。`
-      : `解析完成：共 ${fmtBytes(r.size)}，源站不支持 Range，将自动回退为单连接。`;
-    setStatus("就绪", "idle");
+      ? "解析完成。开始下载前请确认保存路径。"
+      : "不满足安全分段条件，将使用单连接，不支持断点续传。";
+    setStatus("就绪");
     logLine(`解析成功：${r.filename} (${fmtBytes(r.size)}) @ ${r.host}`, "i");
-  } catch (e) {
-    const msg = typeof e === "string" ? e : (e && e.message) || JSON.stringify(e);
-    el.hint.textContent = `解析失败：${msg}`;
-    el.fileInfo.classList.add("hidden");
-    probed = null;
+    return true;
+  } catch (error) {
+    if (pendingProbe !== request) return false;
+    el.hint.textContent = `解析失败：${errorMessage(error)}`;
     setStatus("解析失败", "err");
-    logLine(`解析失败：${msg}`, "e");
+    logLine(el.hint.textContent, "e");
+    return false;
   } finally {
-    el.probeBtn.disabled = false;
-    el.probeBtn.textContent = "解析";
+    if (pendingProbe === request) {
+      pendingProbe = null;
+      syncControls();
+    }
   }
 }
 
 /* ---------- 开始 / 取消 ---------- */
 async function startDownload() {
-  if (running) return;
+  if (task || pendingProbe || !listenersReady) return;
   const url = el.url.value.trim();
   if (!url) {
     el.hint.textContent = "请先粘贴文件链接。";
     return;
   }
-  let out = el.outPath.value.trim();
-  if (!out) {
-    if (!probed) await doProbe();
-    out = el.outPath.value.trim();
-    if (!out) {
-      el.hint.textContent = "请先指定保存路径。";
-      return;
-    }
+  const path = el.outPath.value.trim();
+  if (!path || /[\\/]$/.test(path)) {
+    if (!probed && !(await doProbe())) return;
+    suggestOutput();
   }
 
+  // 任务句柄也用于忽略晚于 finished 返回的 start / cancel 应答。
+  const current = { target: probed && !probed.ranged ? 1 : Number(el.conns.value), cancelling: false };
+  task = current;
+  completedPath = "";
+  syncControls();
   samples = [];
-  el.log.innerHTML = "";
-  running = true;
-  setControlsLocked(true);
-  el.startBtn.classList.add("hidden");
-  el.cancelBtn.classList.remove("hidden");
-  el.cancelBtn.disabled = false;
-  el.openBtn.classList.add("hidden");
-
+  el.log.replaceChildren();
+  el.hint.textContent = "任务进行中，如需修改链接或参数请先取消。";
   el.pgTitle.textContent = "正在连接源站";
-  el.pgSub.textContent = "正在初始化持久 TLS 连接池与分段调度器";
+  el.pgSub.textContent = "正在获取文件信息";
   el.pgPct.textContent = "0.0%";
   el.pgPct.dataset.state = "run";
   el.barFill.style.width = "0%";
   el.barFill.dataset.state = "run";
   el.progressBar.setAttribute("aria-valuenow", "0");
+  el.stBytes.textContent = "0 B";
+  el.stSpeed.textContent = "0 B/s";
+  el.stEta.textContent = "--";
+  el.stErr.textContent = "0";
   setStatus("下载中", "run");
-  activeTargetConns = probed && !probed.ranged ? 1 : Number(el.conns.value);
-  initLanes(activeTargetConns);
+  showConcurrency(0, current.target);
   drawSpark();
 
   try {
     await invoke("start", {
       url,
-      outPath: out,
+      outPath: el.outPath.value.trim(),
       conns: Number(el.conns.value),
       chunk: selectedChunk,
       insecure: el.insecure.checked,
       verify: el.verify.checked,
     });
-    logLine("任务已启动", "i");
-  } catch (e) {
-    const msg = typeof e === "string" ? e : (e && e.message) || String(e);
-    logLine(`启动失败：${msg}`, "e");
-    el.pgTitle.textContent = "启动失败";
-    el.pgSub.textContent = msg;
-    el.pgPct.dataset.state = "err";
-    el.barFill.dataset.state = "err";
-    setStatus("失败", "err");
-    endTask(false);
-  }
-}
-
-function endTask(ok) {
-  running = false;
-  setControlsLocked(false);
-  el.startBtn.classList.remove("hidden");
-  el.cancelBtn.classList.add("hidden");
-  el.cancelBtn.disabled = false;
-  if (ok) {
-    el.openBtn.classList.remove("hidden");
+  } catch (error) {
+    if (task !== current) return;
+    const message = errorMessage(error);
+    finishTask({ ok: false, cancelled: message === "已取消", message });
   }
 }
 
 el.probeBtn.addEventListener("click", doProbe);
 el.startBtn.addEventListener("click", startDownload);
 el.cancelBtn.addEventListener("click", async () => {
-  el.cancelBtn.disabled = true;
+  const current = task;
+  if (!current || current.cancelling) return;
+  current.cancelling = true;
+  syncControls();
+  // 命令应答只表示收到请求。等引擎发出终态再解锁，期间仍显示实际进度。
+  setStatus("正在取消", "run");
   el.pgTitle.textContent = "正在取消...";
-  try { await invoke("cancel"); } catch (_) {}
+  el.pgSub.textContent = "等待下载引擎停止并确认";
+  el.hint.textContent = "正在等待任务退出，请勿重复启动。";
+  try {
+    if (!await invoke("cancel")) throw new Error("引擎未接受取消，任务可能已进入最终保存阶段。");
+  } catch (error) {
+    if (task !== current) return;
+    current.cancelling = false;
+    syncControls();
+    setStatus("下载中", "run");
+    el.pgTitle.textContent = "取消未生效，可重试";
+    el.hint.textContent = errorMessage(error);
+    el.pgSub.textContent = "等待任务进度或重试取消";
+    logLine(`取消失败：${errorMessage(error)}`, "e");
+  }
 });
 
 el.openBtn.addEventListener("click", () => {
-  const p = el.outPath.value.trim();
-  if (p) invoke("reveal", { path: p }).catch(() => {});
+  if (completedPath) {
+    invoke("reveal", { path: completedPath }).catch((e) => logLine(errorMessage(e), "e"));
+  }
 });
 
-el.pickDir.addEventListener("click", async () => {
-  try {
-    const dir = await invoke("open_dir");
-    if (dir) {
-      defaultSaveDir = dir;
-      const fname = probed ? probed.filename : "";
-      el.outPath.value = fname ? joinPath(dir, fname) : dir;
-      logLine(`已重置为默认下载目录：${dir}`, "i");
-    }
-  } catch (_) {}
+el.pickDir.addEventListener("click", () => {
+  el.outPath.value = "";
+  suggestionBase = null;
+  suggestOutput();
+  logLine(`已重置为默认下载目录：${defaultSaveDir}`, "i");
 });
 
-el.clearLogBtn.addEventListener("click", () => {
-  el.log.innerHTML = "";
-});
+el.clearLogBtn.addEventListener("click", () => el.log.replaceChildren());
 
 el.url.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !running) doProbe();
+  if (e.key === "Enter" && !e.isComposing) doProbe();
 });
 
-el.url.addEventListener("input", () => {
-  if (probed) {
-    probed = null;
-    el.fileInfo.classList.add("hidden");
+el.outPath.addEventListener("input", () => { suggestionBase = null; });
+el.insecure.addEventListener("change", invalidateProbe);
+el.url.addEventListener("input", (e) => {
+  invalidateProbe();
+  if (e.inputType === "insertFromPaste" && /^https?:\/\//i.test(el.url.value.trim())) doProbe();
+});
+
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  if (task) return;
+  const text = e.dataTransfer?.getData("text")?.trim();
+  if (text && /^https?:\/\//i.test(text)) {
+    invalidateProbe();
+    el.url.value = text;
+    doProbe();
   }
 });
 
 /* ---------- Tauri 事件监听 ---------- */
-listen("dl://started", (ev) => {
-  const d = ev.payload;
-  activeTargetConns = d.ranged ? Number(el.conns.value) : 1;
+function onStarted({ payload: d }) {
+  if (!task) return;
+  task.target = d.ranged ? Number(el.conns.value) : 1;
+  task.size = d.size;
+  if (probed) {
+    el.fiSize.textContent = fmtBytes(d.size);
+    el.fiRange.textContent = d.ranged ? "支持分段并发" : "单连接";
+  }
   logLine(`文件：${d.filename} (${fmtBytes(d.size)})`, "i");
-  logLine(d.ranged ? "服务器支持分段，启用并发下载" : "服务器不支持分段，使用单连接", "i");
-  initLanes(activeTargetConns);
-});
+  logLine(d.ranged ? "分段下载" : "单连接下载，不支持断点续传", "i");
+  showConcurrency(0, task.target);
+}
 
-listen("dl://progress", (ev) => {
-  const p = ev.payload;
+// 单连接下载可能连续发送多次读取进度。只绘制本帧最后一次，结束时同步刷新。
+function onProgress({ payload }) {
+  if (!task) return;
+  task.errors = Math.max(task.errors || 0, payload.errors);
+  task.pending = payload;
+  task.frame ??= requestAnimationFrame(flushProgress);
+}
+
+function flushProgress() {
+  if (!task?.pending) return;
+  const p = task.pending;
+  task.frame = null;
+  task.pending = null;
   const pct = p.total > 0 ? Math.min(100, (p.downloaded / p.total) * 100) : 0;
   el.pgPct.textContent = `${pct >= 100 ? "100" : pct.toFixed(1)}%`;
   el.barFill.style.width = `${pct}%`;
@@ -537,79 +534,63 @@ listen("dl://progress", (ev) => {
   el.stBytes.textContent = `${fmtBytes(p.downloaded)} / ${fmtBytes(p.total)}`;
   el.stSpeed.textContent = fmtSpeed(p.speed);
   el.stEta.textContent = fmtEta(p.eta);
-  el.stConns.textContent = `${p.conns} / ${activeTargetConns}`;
-  el.stErr.textContent = String(p.errors);
+  showConcurrency(p.conns, task.target);
+  el.stErr.textContent = String(task.errors);
 
-  if (p.state && p.state.startsWith("verifying")) {
+  if (task.cancelling || p.state === "cancelled") {
+    el.pgTitle.textContent = "正在取消...";
+    el.pgSub.textContent = "正在等待任务退出";
+  } else if (p.state === "failed") {
+    el.pgTitle.textContent = "下载中止";
+    el.pgSub.textContent = "正在整理错误信息";
+  } else if (p.state?.startsWith("verifying")) {
     const step = p.state.slice("verifying".length).trim();
     el.pgTitle.textContent = step ? `正在抽样校验 (${step})` : "正在抽样校验";
-    el.pgSub.textContent = "随机回读本地已下载区块并与源站比对完整性";
+    el.pgSub.textContent = "回读本地文件片段并与源站比对";
   } else if (p.state === "finishing") {
     el.pgTitle.textContent = "正在收尾";
-    el.pgSub.textContent = "正在合并状态文件并清理 .olinkstate";
-  } else if (p.state === "cancelled") {
-    el.pgTitle.textContent = "已取消 (保留断点)";
-    el.pgSub.textContent = "再次点击开始下载可从断点继续";
-  } else if (running) {
-    el.pgTitle.textContent = "并发下载中";
-    const ratio = p.speed > 0 ? (p.speed / (400 * 1024)).toFixed(1) : "0.0";
-    el.pgSub.textContent = `当前聚合速度约为单连接限速的 ${ratio} 倍`;
-  }
-
-  if (p.speed > 0) {
+    el.pgSub.textContent = "正在检查下载结果";
+  } else {
+    el.pgTitle.textContent = task.target === 1 ? "单连接下载中" : "并发下载中";
+    el.pgSub.textContent = "实时速度为所有活跃连接的合计值";
     samples.push(p.speed);
     if (samples.length > MAX_SAMPLES) samples.shift();
     drawSpark();
   }
-  updateLanesFromProgress(p, pct);
-});
+}
 
-listen("dl://finished", (ev) => {
-  const f = ev.payload;
-  const ok = Boolean(f.ok);
-  el.barFill.dataset.state = ok ? "ok" : "err";
-  el.pgPct.dataset.state = ok ? "ok" : "err";
-  el.pgTitle.textContent = ok ? "下载完成" : "未完成";
-  setStatus(ok ? "已完成" : "失败", ok ? "ok" : "err");
-  if (ok) {
+function finishTask(f) {
+  if (!task) return;
+  if (task.frame != null) {
+    cancelAnimationFrame(task.frame);
+    flushProgress();
+  }
+  const state = f.ok ? "ok" : f.cancelled ? "idle" : "err";
+  el.barFill.dataset.state = state;
+  el.pgPct.dataset.state = state;
+  el.pgTitle.textContent = f.ok ? "下载完成" : f.cancelled ? "已取消" : "未完成";
+  setStatus(f.ok ? "已完成" : f.cancelled ? "已取消" : "失败", state);
+  if (f.ok) {
+    completedPath = f.path;
     el.pgPct.textContent = "100%";
     el.barFill.style.width = "100%";
     el.progressBar.setAttribute("aria-valuenow", "100");
-    el.pgSub.textContent = `总耗时 ${fmtEta(f.elapsed)} · 平均速度 ${fmtSpeed(f.avg_speed)}`;
-    lanes.forEach((l) => { l.pct = 100; l.speed = 0; l.state = "done"; });
-    renderLanes();
-    logLine(`完成，用时 ${fmtEta(f.elapsed)}，平均 ${fmtSpeed(f.avg_speed)}`, "s");
+    if (task.size != null) el.stBytes.textContent = fmtBytes(task.size);
+    el.pgSub.textContent = `${f.message} · 总耗时 ${fmtEta(f.elapsed)} · 平均速度 ${fmtSpeed(f.avg_speed)}`;
+    logLine(el.pgSub.textContent, "s");
     logLine(`保存到 ${f.path}`, "s");
   } else {
     el.pgSub.textContent = f.message || "任务未完成";
-    lanes.forEach((l) => { l.speed = 0; l.state = "idle"; });
-    renderLanes();
-    logLine(f.message || "任务未完成", "e");
-    if (f.errors && f.errors.length) {
-      f.errors.slice(0, 6).forEach((m) => logLine(`  ${m}`, "e"));
-    }
+    logLine(el.pgSub.textContent, f.cancelled ? "i" : "e");
+    f.errors?.filter((m) => m !== f.message).slice(0, 6).forEach((m) => logLine(`  ${m}`, "e"));
   }
-  endTask(ok);
-});
-
-/* ---------- 拖放与粘贴自动解析 ---------- */
-window.addEventListener("dragover", (e) => e.preventDefault());
-window.addEventListener("drop", (e) => {
-  e.preventDefault();
-  if (running) return;
-  const text = e.dataTransfer?.getData("text");
-  if (text && /^https?:\/\//i.test(text.trim())) {
-    el.url.value = text.trim();
-    doProbe();
-  }
-});
-
-el.url.addEventListener("paste", () => {
-  setTimeout(() => {
-    const v = el.url.value.trim();
-    if (/^https?:\/\//i.test(v) && !running) doProbe();
-  }, 60);
-});
+  showConcurrency(0, task.target);
+  el.stSpeed.textContent = "0 B/s";
+  el.stEta.textContent = "--";
+  task = null;
+  el.hint.textContent = initialHint;
+  syncControls();
+}
 
 /* ---------- 初始化 ---------- */
 window.addEventListener("resize", drawSpark);
@@ -619,8 +600,21 @@ try {
 } catch (_) {}
 
 syncConns(24);
+syncControls();
 invoke("open_dir").then((d) => {
   defaultSaveDir = d || "";
-  if (!el.outPath.value && d) el.outPath.placeholder = d;
-}).catch(() => {});
+  if (d) el.outPath.placeholder = joinPath(d, "文件名");
+  syncControls();
+}).catch((e) => logLine(`无法读取默认下载目录：${errorMessage(e)}`, "e"));
+Promise.all([
+  listen("dl://started", onStarted),
+  listen("dl://progress", onProgress),
+  listen("dl://finished", (event) => finishTask(event.payload)),
+]).then(() => {
+  listenersReady = true;
+  syncControls();
+}).catch((e) => {
+  logLine(`无法监听下载状态，请重启应用：${errorMessage(e)}`, "e");
+  el.startBtn.textContent = "监听失败，请重启";
+});
 drawSpark();

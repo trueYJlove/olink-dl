@@ -23,7 +23,7 @@
     </div>
 
     <div class="topbar-controls">
-      <span class="status-readout" id="engineStatus" data-state="idle">就绪</span>
+      <span class="status-readout" id="engineStatus" role="status" data-state="idle">就绪</span>
       <div class="segmented" role="group" aria-label="界面主题">
         <button type="button" id="themeDarkBtn" aria-pressed="true">深色</button>
         <button type="button" id="themeLightBtn" aria-pressed="false">浅色</button>
@@ -51,15 +51,15 @@
 
     <div class="url-bar">
       <div class="url-input-wrap">
-        <input id="url" type="text" spellcheck="false" autocomplete="off"
+        <input id="url" aria-describedby="hint" type="text" spellcheck="false" autocomplete="off"
                placeholder="粘贴 OpenList / DogList 页面链接或直链，例如 https://host:5245/ty1/file.iso" />
         <button type="button" id="probeBtn" class="inline-probe">解析</button>
       </div>
-      <button type="button" id="startBtn" class="btn-primary">开始下载</button>
+      <button type="button" id="startBtn" class="btn-primary" disabled>开始下载</button>
       <button type="button" id="cancelBtn" class="btn-danger hidden">取消下载</button>
     </div>
 
-    <div class="hint-row" id="hint">支持自动转换 /d/ 真实直链与多级 3xx 跳转，也可以直接拖放或粘贴链接。</div>
+    <div class="hint-row" id="hint" role="status">支持自动转换 /d/ 真实直链与多级 3xx 跳转，也可以直接拖放或粘贴链接。</div>
 
     <div class="file-strip hidden" id="fileInfo">
       <div class="file-name" id="fiName">--</div>
@@ -78,10 +78,10 @@
       <h2 class="section-title">下载参数</h2>
 
       <div class="config-group">
-        <label class="field-label" for="outPath">保存路径</label>
+        <label class="field-label" for="outPath">保存路径（含文件名）</label>
         <div class="path-row">
           <input id="outPath" class="text-input" type="text" spellcheck="false" />
-          <button type="button" id="pickDir" class="btn-secondary">默认目录</button>
+          <button type="button" id="pickDir" class="btn-secondary" disabled>默认目录</button>
         </div>
       </div>
 
@@ -118,17 +118,17 @@
         <div class="switch-list">
           <label class="switch-row">
             <span class="switch-copy">
-              <span class="switch-title">完成后抽样校验</span>
-              <span class="switch-desc">随机回读多个区块并与源站比对</span>
+              <span class="switch-title">分段下载后抽样校验</span>
+              <span class="switch-desc">回读片段与源站比对，不等同于全文件校验</span>
             </span>
             <input type="checkbox" id="verify" class="switch-input" checked />
           </label>
           <label class="switch-row">
             <span class="switch-copy">
               <span class="switch-title">忽略证书错误</span>
-              <span class="switch-desc">允许自签名或非标准端口 HTTPS 节点</span>
+              <span class="switch-desc">开启后无法确认服务器身份，存在被冒充的风险</span>
             </span>
-            <input type="checkbox" id="insecure" class="switch-input" checked />
+            <input type="checkbox" id="insecure" class="switch-input" autocomplete="off" />
           </label>
         </div>
       </div>
@@ -138,12 +138,12 @@
       <div class="telemetry-head">
         <div class="phase-block">
           <h2 class="phase-title" id="pgTitle">等待任务</h2>
-          <div class="phase-sub" id="pgSub">粘贴链接并点击开始下载，自动从断点续传</div>
+          <div class="phase-sub" id="pgSub">粘贴链接并点击开始下载，符合条件时自动续传</div>
         </div>
         <div class="pct-display" id="pgPct" data-state="idle">0.0%</div>
       </div>
 
-      <div class="rail" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressBar">
+      <div class="rail" role="progressbar" aria-label="下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressBar">
         <div class="rail-fill" id="barFill" data-state="idle"></div>
       </div>
 
@@ -165,26 +165,29 @@
           <span class="metric-value" id="stConns">0 / 24</span>
         </div>
         <div class="metric-cell">
-          <span class="metric-label">重试错误</span>
+          <span class="metric-label">重试次数</span>
           <span class="metric-value" id="stErr">0</span>
         </div>
       </div>
 
       <div class="viz-section">
         <div class="viz-toolbar">
-          <div class="segmented" id="vizTabs" role="tablist" aria-label="监控视图切换">
-            <button type="button" role="tab" data-view="curve" aria-pressed="true">吞吐曲线</button>
-            <button type="button" role="tab" data-view="lanes" aria-pressed="false">通道矩阵</button>
+          <div class="segmented" id="vizTabs" role="group" aria-label="监控视图切换">
+            <button type="button" data-view="curve" aria-pressed="true">吞吐曲线</button>
+            <button type="button" data-view="lanes" aria-pressed="false">并发概览</button>
           </div>
           <div class="viz-legend" id="curveLegend">
             <span class="legend-item"><span class="legend-swatch"></span>聚合吞吐</span>
-            <span class="legend-item"><span class="legend-swatch baseline"></span>单连接基线 400 KiB/s</span>
+            <span class="legend-item"><span class="legend-swatch baseline"></span>参考线 400 KiB/s</span>
           </div>
         </div>
 
         <div class="viz-stage">
-          <canvas id="spark" height="120"></canvas>
-          <div id="lanesGrid" class="lanes-grid hidden"></div>
+          <canvas id="spark" height="120" role="img" aria-label="最近的聚合吞吐曲线"></canvas>
+          <div id="lanesPanel" class="hidden">
+            <div class="helper-note">亮格代表活跃连接数，不表示单条连接的进度或速度。</div>
+            <div id="lanesGrid" class="lanes-grid" aria-hidden="true"></div>
+          </div>
         </div>
       </div>
 
@@ -196,7 +199,7 @@
             <button type="button" id="clearLogBtn" class="text-action">清空日志</button>
           </div>
         </div>
-        <div class="console-box" id="log" aria-live="polite"></div>
+        <div class="console-box" id="log" role="log" aria-label="运行日志" tabindex="0"></div>
       </div>
     </section>
   </main>

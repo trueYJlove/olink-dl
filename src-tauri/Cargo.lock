@@ -2186,12 +2186,14 @@ dependencies = [
 name = "olink-dl"
 version = "1.0.0"
 dependencies = [
+ "mio",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tauri",
  "tauri-build",
+ "url",
  "webpki-roots 0.26.11",
 ]
 

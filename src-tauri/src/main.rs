@@ -12,7 +12,10 @@ fn show_error_box(msg: &str) {
     }
     const MB_ICONERROR: u32 = 0x0000_0010;
     fn wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
     let text = wide(msg);
     let cap = wide("olink-dl 启动失败");

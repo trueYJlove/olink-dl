@@ -1,19 +1,20 @@
 //! Tauri 命令层：探测链接、启动下载、取消、打开文件夹。
 
+#[cfg(test)]
+mod download_tests;
 mod engine;
 mod net;
+mod output;
+mod session;
 mod source;
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
-
-use engine::{Engine, Finished, Progress};
+use engine::Engine;
 use net::HttpClient;
-use source::{safe_filename, ArcSource, Source};
+use serde::Serialize;
+use session::Sessions;
+use source::Source;
+use std::path::PathBuf;
+use tauri::{AppHandle, Emitter, State};
 
 #[derive(Serialize, Clone)]
 pub struct ProbeResult {
@@ -29,15 +30,6 @@ pub struct ProbeError {
     message: String,
 }
 
-struct Session {
-    cancelled: Arc<AtomicBool>,
-}
-
-#[derive(Default)]
-struct AppState {
-    session: Arc<Mutex<Option<Session>>>,
-}
-
 fn default_dir() -> PathBuf {
     // 优先使用「下载」文件夹，否则退回当前目录
     if let Ok(home) = std::env::var("USERPROFILE") {
@@ -50,15 +42,20 @@ fn default_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+async fn resolve(url: String, client: HttpClient) -> Result<Source, String> {
+    tauri::async_runtime::spawn_blocking(move || Source::new(&url, client))
+        .await
+        .map_err(|_| "解析线程异常退出".to_string())?
+}
+
 #[tauri::command]
 async fn probe(url: String, insecure: bool) -> Result<ProbeResult, ProbeError> {
-    let client = HttpClient::new(insecure, 25);
-    let src = Source::new(&url, client).map_err(|e| ProbeError { message: e })?;
-    let info = src.info().ok_or(ProbeError {
-        message: "未能获取文件信息".into(),
-    })?;
+    let info = resolve(url, HttpClient::new(insecure, 25))
+        .await
+        .map_err(|message| ProbeError { message })?
+        .info;
     Ok(ProbeResult {
-        filename: safe_filename(&info.filename),
+        filename: info.filename,
         size: info.size,
         ranged: info.ranged,
         host: info.direct_host,
@@ -67,9 +64,10 @@ async fn probe(url: String, insecure: bool) -> Result<ProbeResult, ProbeError> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start(
     app: AppHandle,
-    state: State<'_, AppState>,
+    state: State<'_, Sessions>,
     url: String,
     out_path: String,
     conns: u32,
@@ -77,115 +75,82 @@ async fn start(
     insecure: bool,
     verify: bool,
 ) -> Result<(), String> {
-    {
-        let guard = state.session.lock().unwrap();
-        if let Some(s) = guard.as_ref() {
-            if !s.cancelled.load(Ordering::Relaxed) {
-                return Err("已有下载任务在进行".into());
-            }
-        }
+    engine::validate_options(conns, chunk)?;
+    let path = PathBuf::from(&out_path);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("请指定文件名")?;
+    if source::safe_filename(name) != name || out_path.ends_with(['/', '\\']) {
+        return Err("保存文件名无效，请更换文件名".into());
     }
-
-    let client = HttpClient::new(insecure, 25);
-    let src: ArcSource = Arc::new(Source::new(&url, client.clone()).map_err(|e| e)?);
-    let info = src.info().ok_or("未能获取文件信息")?;
-
-    if let Some(parent) = PathBuf::from(&out_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {e}"))?;
-        }
+    let session = state.reserve()?;
+    let mut client = HttpClient::new(insecure, 25);
+    client.interrupt = session.control.interrupt.clone();
+    let resolved = resolve(url, client).await;
+    session.control.check()?;
+    let src = resolved?;
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {e}"))?;
     }
-
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let errors = Arc::new(Mutex::new(Vec::new()));
-
-    {
-        let mut guard = state.session.lock().unwrap();
-        *guard = Some(Session {
-            cancelled: cancelled.clone(),
-        });
-    }
-
+    let started = serde_json::json!({
+        "path":out_path,
+        "size":src.info.size,
+        "ranged":src.info.ranged,
+        "filename":src.info.filename,
+    });
     let engine = Engine {
         src,
-        out_path: out_path.clone(),
+        out_path,
         conns,
         chunk,
-        client,
-        cancelled: cancelled.clone(),
-        downloaded,
-        errors,
         verify,
+        control: session.control.clone(),
     };
-
-    let (tx, rx) = std::sync::mpsc::channel::<Progress>();
-    let (dtx, drx) = std::sync::mpsc::channel::<Finished>();
-
-    // 进度转发到前端
-    let app_progress = app.clone();
-    std::thread::spawn(move || {
-        for p in rx {
-            let _ = app_progress.emit("dl://progress", p);
-        }
-    });
-
-    let app_done = app.clone();
-    let session_ref = state.session.clone();
-    std::thread::spawn(move || {
-        for f in drx {
-            if let Ok(mut guard) = session_ref.lock() {
-                *guard = None;
-            }
-            let _ = app_done.emit("dl://finished", f);
-        }
-    });
-
-    engine.start(tx, dtx);
-
-    // 记录文件信息，供前端展示
-    let _ = app.emit(
-        "dl://started",
-        serde_json::json!({
-            "path": out_path,
-            "size": info.size,
-            "ranged": info.ranged,
-            "filename": info.filename,
-        }),
-    );
+    // 三类事件由同一线程顺序转发，不让尾部进度覆盖完成状态。
+    std::thread::Builder::new()
+        .name("download".into())
+        .spawn(move || {
+            let _ = app.emit("dl://started", started);
+            let finished = engine.run(|progress| {
+                let _ = app.emit("dl://progress", progress);
+            });
+            let _ = app.emit("dl://finished", finished);
+            drop(session);
+        })
+        .map_err(|e| format!("无法启动下载线程：{e}"))?;
     Ok(())
 }
 
 #[tauri::command]
-fn cancel(state: State<'_, AppState>) -> bool {
-    let mut guard = state.session.lock().unwrap();
-    match guard.as_mut() {
-        Some(s) => {
-            s.cancelled.store(true, Ordering::Relaxed);
-            true
-        }
-        None => false,
-    }
+fn cancel(state: State<'_, Sessions>) -> bool {
+    state.cancel()
 }
 
 #[tauri::command]
 fn reveal(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let p = PathBuf::from(&path);
+        let p = std::path::absolute(path).map_err(|e| format!("保存路径无效：{e}"))?;
         let arg = if p.is_file() {
             format!("/select,{}", p.display())
-        } else {
+        } else if p.is_dir() {
             p.display().to_string()
+        } else {
+            return Err("文件或目录不存在".into());
         };
-        std::process::Command::new("explorer")
+        let shell = std::env::var_os("SystemRoot").ok_or("找不到系统目录")?;
+        std::process::Command::new(PathBuf::from(shell).join("explorer.exe"))
             .arg(arg)
             .spawn()
             .map_err(|e| format!("无法打开资源管理器: {e}"))?;
-        return Ok(());
+        Ok(())
     }
-    #[allow(unreachable_code)]
-    Err("当前平台不支持".into())
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err("当前平台不支持".into())
+    }
 }
 
 #[tauri::command]
@@ -196,7 +161,7 @@ fn open_dir() -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(AppState::default())
+        .manage(Sessions::default())
         .invoke_handler(tauri::generate_handler![
             probe, start, cancel, reveal, open_dir
         ])
