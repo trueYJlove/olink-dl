@@ -43,14 +43,19 @@ const el = {
   log: $("log"),
   themeDarkBtn: $("themeDarkBtn"),
   themeLightBtn: $("themeLightBtn"),
+  winMinBtn: $("winMinBtn"),
+  winMaxBtn: $("winMaxBtn"),
+  winCloseBtn: $("winCloseBtn"),
 };
 
 let probed = null;
 let running = false;
 let selectedChunk = 0;
+let activeTargetConns = 24;
 let samples = [];
 let lanes = [];
 let defaultSaveDir = "";
+let lastProbedFilename = "";
 const MAX_SAMPLES = 120;
 
 /* ---------- 工具函数 ---------- */
@@ -87,6 +92,22 @@ function joinPath(dir, name) {
   return dir.replace(/[\\/]+$/, "") + sep + name;
 }
 
+function resolveSaveDir(currentVal, fallbackDir) {
+  if (!currentVal) return fallbackDir;
+  const trimmed = currentVal.replace(/[\\/]+$/, "");
+  if (lastProbedFilename && trimmed.endsWith(lastProbedFilename)) {
+    const parent = trimmed.slice(0, trimmed.length - lastProbedFilename.length).replace(/[\\/]+$/, "");
+    return parent || fallbackDir;
+  }
+  const lastSep = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+  const tail = lastSep >= 0 ? trimmed.slice(lastSep + 1) : trimmed;
+  const normDefault = defaultSaveDir.replace(/[\\/]+$/, "");
+  if (lastSep >= 0 && tail.includes(".") && trimmed !== normDefault) {
+    return trimmed.slice(0, lastSep);
+  }
+  return trimmed;
+}
+
 function setStatus(text, state) {
   el.engineStatus.textContent = text;
   el.engineStatus.dataset.state = state || "idle";
@@ -115,6 +136,14 @@ function setTheme(theme) {
 
 el.themeDarkBtn.addEventListener("click", () => setTheme("dark"));
 el.themeLightBtn.addEventListener("click", () => setTheme("light"));
+
+/* ---------- 无边框窗口控制 ---------- */
+if (window.__TAURI__ && window.__TAURI__.window && window.__TAURI__.window.getCurrentWindow) {
+  const appWin = window.__TAURI__.window.getCurrentWindow();
+  el.winMinBtn.addEventListener("click", () => appWin.minimize().catch(() => {}));
+  el.winMaxBtn.addEventListener("click", () => appWin.toggleMaximize().catch(() => {}));
+  el.winCloseBtn.addEventListener("click", () => appWin.close().catch(() => {}));
+}
 
 /* ---------- 并发与分段控制 ---------- */
 function syncConns(val) {
@@ -279,7 +308,7 @@ function initLanes(count) {
 }
 
 function updateLanesFromProgress(p, pct) {
-  const targetCount = Math.max(1, Number(el.conns.value) || 1);
+  const targetCount = Math.max(1, activeTargetConns || 1);
   if (lanes.length !== targetCount) {
     initLanes(targetCount);
   }
@@ -356,10 +385,9 @@ async function doProbe() {
 
     const currentVal = el.outPath.value.trim();
     const saveDir = r.save_dir || r.saveDir || defaultSaveDir;
-    const baseDir = currentVal
-      ? currentVal.replace(/[\\/][^\\/]+$/, "")
-      : saveDir;
+    const baseDir = resolveSaveDir(currentVal, saveDir);
     el.outPath.value = joinPath(baseDir, r.filename);
+    lastProbedFilename = r.filename;
 
     el.hint.textContent = r.ranged
       ? `解析完成：共 ${fmtBytes(r.size)}，支持多连接分段并发。`
@@ -414,7 +442,8 @@ async function startDownload() {
   el.barFill.dataset.state = "run";
   el.progressBar.setAttribute("aria-valuenow", "0");
   setStatus("下载中", "run");
-  initLanes(probed && !probed.ranged ? 1 : Number(el.conns.value));
+  activeTargetConns = probed && !probed.ranged ? 1 : Number(el.conns.value);
+  initLanes(activeTargetConns);
   drawSpark();
 
   try {
@@ -493,9 +522,10 @@ el.url.addEventListener("input", () => {
 /* ---------- Tauri 事件监听 ---------- */
 listen("dl://started", (ev) => {
   const d = ev.payload;
+  activeTargetConns = d.ranged ? Number(el.conns.value) : 1;
   logLine(`文件：${d.filename} (${fmtBytes(d.size)})`, "i");
   logLine(d.ranged ? "服务器支持分段，启用并发下载" : "服务器不支持分段，使用单连接", "i");
-  initLanes(d.ranged ? Number(el.conns.value) : 1);
+  initLanes(activeTargetConns);
 });
 
 listen("dl://progress", (ev) => {
@@ -507,11 +537,12 @@ listen("dl://progress", (ev) => {
   el.stBytes.textContent = `${fmtBytes(p.downloaded)} / ${fmtBytes(p.total)}`;
   el.stSpeed.textContent = fmtSpeed(p.speed);
   el.stEta.textContent = fmtEta(p.eta);
-  el.stConns.textContent = `${p.conns} / ${Number(el.conns.value)}`;
+  el.stConns.textContent = `${p.conns} / ${activeTargetConns}`;
   el.stErr.textContent = String(p.errors);
 
   if (p.state && p.state.startsWith("verifying")) {
-    el.pgTitle.textContent = "正在抽样校验";
+    const step = p.state.slice("verifying".length).trim();
+    el.pgTitle.textContent = step ? `正在抽样校验 (${step})` : "正在抽样校验";
     el.pgSub.textContent = "随机回读本地已下载区块并与源站比对完整性";
   } else if (p.state === "finishing") {
     el.pgTitle.textContent = "正在收尾";

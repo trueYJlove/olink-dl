@@ -73,9 +73,10 @@ html, body {
 }
 
 .shell {
-  min-height: 100%;
+  min-height: 100vh;
   display: flex;
   flex-direction: column;
+  border: 1px solid var(--border);
 }
 
 /* ---------- Top Header ---------- */
@@ -97,6 +98,8 @@ html, body {
   align-items: center;
   gap: 12px;
   min-width: 0;
+  pointer-events: none;
+  user-select: none;
 }
 
 .brand-mark {
@@ -144,7 +147,7 @@ html, body {
 .topbar-controls {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
   flex-shrink: 0;
 }
 
@@ -153,12 +156,57 @@ html, body {
   font-weight: 600;
   color: var(--text-muted);
   white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
   transition: color 180ms var(--ease);
 }
 
 .status-readout[data-state="run"] { color: var(--accent); }
 .status-readout[data-state="ok"] { color: var(--ok); }
 .status-readout[data-state="err"] { color: var(--danger); }
+
+.win-sep {
+  width: 1px;
+  height: 16px;
+  background-color: var(--border-strong);
+  flex-shrink: 0;
+}
+
+.win-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.win-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  width: 30px;
+  height: 28px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color 150ms var(--ease), color 150ms var(--ease);
+}
+
+.win-btn svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+}
+
+.win-btn:hover {
+  background-color: var(--surface-hover);
+  color: var(--text);
+}
+
+.win-btn.win-close:hover {
+  background-color: var(--danger);
+  color: #ffffff;
+}
 
 /* Connected Segmented Control */
 .segmented {

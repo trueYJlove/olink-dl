@@ -35,7 +35,7 @@ struct Session {
 
 #[derive(Default)]
 struct AppState {
-    session: Mutex<Option<Session>>,
+    session: Arc<Mutex<Option<Session>>>,
 }
 
 fn default_dir() -> PathBuf {
@@ -131,8 +131,12 @@ async fn start(
     });
 
     let app_done = app.clone();
+    let session_ref = state.session.clone();
     std::thread::spawn(move || {
         for f in drx {
+            if let Ok(mut guard) = session_ref.lock() {
+                *guard = None;
+            }
             let _ = app_done.emit("dl://finished", f);
         }
     });

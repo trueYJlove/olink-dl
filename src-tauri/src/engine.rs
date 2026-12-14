@@ -381,6 +381,11 @@ fn run_inner(
     let covered: u64 = existing.iter().map(|&(a, b)| b - a + 1).sum();
     downloaded.store(covered, Ordering::Relaxed);
 
+    if size == 0 {
+        drop_state(out);
+        return Ok(true);
+    }
+
     if !info.ranged {
         return stream_download(&src, out, size, &client, &cancelled, &downloaded, &tx, verify);
     }
