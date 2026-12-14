@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --font-sans: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
 
@@ -34,6 +35,7 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #f4f3ef;
   --surface: #ffffff;
   --surface-2: #eae8e1;
@@ -69,11 +71,12 @@ html, body {
   font-size: var(--text-base);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
+  overflow: hidden;
 }
 
 .shell {
-  min-height: 100vh;
+  height: 100vh;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   border: 1px solid var(--border);
@@ -81,9 +84,7 @@ html, body {
 
 /* ---------- Top Header ---------- */
 .topbar {
-  position: sticky;
-  top: 0;
-  z-index: 20;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -91,6 +92,15 @@ html, body {
   padding: 11px 24px;
   background-color: var(--bg);
   border-bottom: 1px solid var(--border);
+}
+
+.app-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 .brand {
@@ -258,6 +268,7 @@ html, body {
 
 /* ---------- Command Strip ---------- */
 .command-strip {
+  flex-shrink: 0;
   padding: 14px 24px 13px;
   border-bottom: 1px solid var(--border);
   background-color: var(--surface);
@@ -499,7 +510,7 @@ html, body {
 }
 
 .pane {
-  padding: 16px 24px;
+  padding: 14px 24px;
   min-width: 0;
 }
 
@@ -507,13 +518,13 @@ html, body {
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 11px;
 }
 
 .pane-telemetry {
   display: flex;
   flex-direction: column;
-  gap: 15px;
+  gap: 13px;
 }
 
 .section-title {
@@ -527,11 +538,15 @@ html, body {
 .config-group {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
+}
+
+.config-group .field-label {
+  margin-bottom: 0;
 }
 
 .config-group + .config-group {
-  padding-top: 13px;
+  padding-top: 10px;
   border-top: 1px solid var(--border);
 }
 
@@ -594,7 +609,7 @@ html, body {
 .range-slider {
   width: 100%;
   height: 6px;
-  margin: 6px 0 10px;
+  margin: 4px 0 6px;
   -webkit-appearance: none;
   appearance: none;
   border-radius: 3px;
@@ -639,7 +654,7 @@ html, body {
 .switch-list {
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 8px;
 }
 
 .switch-row {
@@ -907,6 +922,11 @@ html, body {
 .lane-fill.idle { background-color: var(--border-strong); }
 
 /* Event Console */
+.pane-telemetry .viz-section:last-child {
+  flex: 1;
+  min-height: 0;
+}
+
 .console-head {
   display: flex;
   align-items: center;
@@ -925,7 +945,10 @@ html, body {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 10px 14px;
-  height: 122px;
+  flex: 1;
+  min-height: 120px;
+  height: auto;
+  contain: size;
   overflow-y: auto;
   font-family: var(--font-mono);
   font-size: var(--text-sm);
@@ -933,8 +956,33 @@ html, body {
   color: var(--text-muted);
 }
 
-.console-box::-webkit-scrollbar { width: 6px; }
-.console-box::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 4px; }
+.app-scroll::-webkit-scrollbar,
+.console-box::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.app-scroll::-webkit-scrollbar-track,
+.console-box::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.app-scroll::-webkit-scrollbar-thumb,
+.console-box::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 3px;
+}
+
+.app-scroll::-webkit-scrollbar-thumb:hover,
+.console-box::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+.app-scroll::-webkit-scrollbar-corner,
+.console-box::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
 .console-box .log-i { color: var(--text); }
 .console-box .log-s { color: var(--ok); }
 .console-box .log-w { color: var(--warn); }
@@ -942,6 +990,7 @@ html, body {
 
 /* ---------- Footer ---------- */
 .footer {
+  flex-shrink: 0;
   padding: 9px 24px;
   border-top: 1px solid var(--border);
   display: flex;

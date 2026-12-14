@@ -12,10 +12,10 @@
     "windows": [
       {
         "title": "olink-dl · 多连接下载器",
-        "width": 1040,
-        "height": 760,
-        "minWidth": 860,
-        "minHeight": 620,
+        "width": 1080,
+        "height": 840,
+        "minWidth": 900,
+        "minHeight": 680,
         "resizable": true,
         "decorations": false,
         "center": true,
