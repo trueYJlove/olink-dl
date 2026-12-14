@@ -4,163 +4,81 @@ const { listen } = window.__TAURI__.event;
 const $ = (id) => document.getElementById(id);
 
 const el = {
-  url: $("url"), probeBtn: $("probeBtn"), hint: $("hint"),
-  fileInfo: $("fileInfo"), fiName: $("fiName"), fiSize: $("fiSize"),
-  fiHost: $("fiHost"), fiRange: $("fiRange"),
-  outPath: $("outPath"), pickDir: $("pickDir"),
-  conns: $("conns"), connsNum: $("connsNum"), chunk: $("chunk"),
-  verify: $("verify"), insecure: $("insecure"),
-  progressCard: $("progressCard"), pgTitle: $("pgTitle"), pgPct: $("pgPct"),
-  barFill: $("barFill"), stBytes: $("stBytes"), stSpeed: $("stSpeed"),
-  stEta: $("stEta"), stConns: $("stConns"), stErr: $("stErr"),
-  spark: $("spark"), cancelBtn: $("cancelBtn"), openBtn: $("openBtn"),
-  log: $("log"), badge: $("engineBadge"),
-  progressCard: $("progressCard"),
+  url: $("url"),
+  probeBtn: $("probeBtn"),
+  startBtn: $("startBtn"),
+  cancelBtn: $("cancelBtn"),
+  hint: $("hint"),
+  fileInfo: $("fileInfo"),
+  fiName: $("fiName"),
+  fiSize: $("fiSize"),
+  fiHost: $("fiHost"),
+  fiRange: $("fiRange"),
+  outPath: $("outPath"),
+  pickDir: $("pickDir"),
+  conns: $("conns"),
+  connsNum: $("connsNum"),
+  connPresets: $("connPresets"),
+  speedEst: $("speedEst"),
+  chunkGroup: $("chunkGroup"),
+  verify: $("verify"),
+  insecure: $("insecure"),
+  engineStatus: $("engineStatus"),
+  pgTitle: $("pgTitle"),
+  pgSub: $("pgSub"),
+  pgPct: $("pgPct"),
+  progressBar: $("progressBar"),
+  barFill: $("barFill"),
+  stBytes: $("stBytes"),
+  stSpeed: $("stSpeed"),
+  stEta: $("stEta"),
+  stConns: $("stConns"),
+  stErr: $("stErr"),
+  spark: $("spark"),
+  lanesGrid: $("lanesGrid"),
+  vizTabs: $("vizTabs"),
+  curveLegend: $("curveLegend"),
+  openBtn: $("openBtn"),
+  clearLogBtn: $("clearLogBtn"),
+  log: $("log"),
+  themeDarkBtn: $("themeDarkBtn"),
+  themeLightBtn: $("themeLightBtn"),
 };
 
 let probed = null;
 let running = false;
+let selectedChunk = 0;
 let samples = [];
+let lanes = [];
+let defaultSaveDir = "";
 const MAX_SAMPLES = 120;
 
-/* ---------- 工具 ---------- */
+/* ---------- 工具函数 ---------- */
 function fmtBytes(n) {
   if (!n || n < 0) return "0 B";
   const u = ["B", "KiB", "MiB", "GiB", "TiB"];
-  let i = 0, v = n;
-  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
-  return `${v < 10 && i > 0 ? v.toFixed(2) : Math.round(v)} ${u[i]}`;
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < u.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v < 10 && i > 0 ? v.toFixed(2) : v < 100 && i > 0 ? v.toFixed(1) : Math.round(v)} ${u[i]}`;
 }
-function fmtSpeed(n) { return n > 0 ? fmtBytes(n) + "/s" : "0 B/s"; }
+
+function fmtSpeed(n) {
+  return n > 0 ? `${fmtBytes(n)}/s` : "0 B/s";
+}
+
 function fmtEta(s) {
   if (!s || s <= 0 || !isFinite(s) || s > 86400 * 7) return "--";
   s = Math.round(s);
-  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
-  if (h) return `${h}h${String(m).padStart(2, "0")}m`;
-  if (m) return `${m}m${String(sec).padStart(2, "0")}s`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m) return `${m}m ${String(sec).padStart(2, "0")}s`;
   return `${sec}s`;
-}
-function setBadge(text, cls) {
-  el.badge.textContent = text;
-  el.badge.className = "badge" + (cls ? " " + cls : "");
-}
-function logLine(msg, cls) {
-  const d = document.createElement("div");
-  if (cls) d.className = cls;
-  const t = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-  d.textContent = `[${t}] ${msg}`;
-  el.log.appendChild(d);
-  el.log.scrollTop = el.log.scrollHeight;
-  while (el.log.children.length > 120) el.log.removeChild(el.log.firstChild);
-}
-
-/* ---------- 并发滑块 ---------- */
-function syncConns(from) {
-  let v = from === "range" ? +el.conns.value : +el.connsNum.value;
-  v = Math.max(1, Math.min(64, isNaN(v) ? 24 : v));
-  el.conns.value = v;
-  el.connsNum.value = v;
-  el.conns.style.setProperty("--pct", ((v - 1) / 63 * 100) + "%");
-}
-el.conns.addEventListener("input", () => syncConns("range"));
-el.connsNum.addEventListener("input", () => syncConns("num"));
-syncConns("num");
-
-/* ---------- 速度曲线 ---------- */
-function drawSpark() {
-  const cv = el.spark;
-  const dpr = window.devicePixelRatio || 1;
-  const w = cv.clientWidth, h = cv.clientHeight || 72;
-  if (cv.width !== w * dpr || cv.height !== h * dpr) {
-    cv.width = w * dpr; cv.height = h * dpr;
-  }
-  const ctx = cv.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
-  if (samples.length < 2) return;
-
-  const max = Math.max(...samples, 1) * 1.18;
-  const pad = 7;
-  const plotW = w - pad * 2, plotH = h - pad * 2;
-
-  // 网格
-  ctx.strokeStyle = "rgba(255,255,255,.045)";
-  ctx.lineWidth = 1;
-  for (let i = 1; i <= 3; i++) {
-    const y = pad + (plotH * i) / 4;
-    ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(w - pad, y); ctx.stroke();
-  }
-
-  const pts = samples.map((v, i) => [
-    pad + (i / (MAX_SAMPLES - 1)) * plotW,
-    pad + plotH - (v / max) * plotH,
-  ]);
-
-  // 填充渐变
-  const grad = ctx.createLinearGradient(0, pad, 0, h - pad);
-  grad.addColorStop(0, "rgba(59,130,246,.42)");
-  grad.addColorStop(1, "rgba(34,211,238,.02)");
-  ctx.beginPath();
-  ctx.moveTo(pts[0][0], h - pad);
-  for (const [x, y] of pts) ctx.lineTo(x, y);
-  ctx.lineTo(pts[pts.length - 1][0], h - pad);
-  ctx.closePath();
-  ctx.fillStyle = grad;
-  ctx.fill();
-
-  // 折线
-  ctx.beginPath();
-  pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
-  ctx.strokeStyle = "#60a5fa";
-  ctx.lineWidth = 1.8;
-  ctx.lineJoin = "round";
-  ctx.stroke();
-
-  // 末端光点
-  const [lx, ly] = pts[pts.length - 1];
-  ctx.beginPath();
-  ctx.arc(lx, ly, 3, 0, Math.PI * 2);
-  ctx.fillStyle = "#a5f3fc";
-  ctx.shadowColor = "#22d3ee";
-  ctx.shadowBlur = 9;
-  ctx.fill();
-  ctx.shadowBlur = 0;
-}
-
-/* ---------- 解析链接 ---------- */
-async function doProbe() {
-  const url = el.url.value.trim();
-  if (!url) { el.hint.textContent = "请先粘贴文件链接。"; return; }
-  el.probeBtn.disabled = true;
-  el.probeBtn.textContent = "解析中…";
-  setBadge("解析中", "run");
-  el.hint.textContent = "正在解析真实下载地址…";
-  try {
-    const r = await invoke("probe", { url, insecure: el.insecure.checked });
-    probed = r;
-    el.fileInfo.classList.remove("hidden");
-    el.fiName.textContent = r.filename;
-    el.fiSize.textContent = fmtBytes(r.size);
-    el.fiHost.textContent = r.host;
-    el.fiRange.textContent = r.ranged ? "支持分段" : "不支持分段（单连接）";
-    const dir = el.outPath.value.trim() || r.saveDir;
-    el.outPath.value = joinPath(dir, r.filename);
-    el.hint.textContent = r.ranged
-      ? `已解析：共 ${fmtBytes(r.size)}，支持分段并发下载。`
-      : `已解析：共 ${fmtBytes(r.size)}，服务器不支持分段，将使用单连接。`;
-    setBadge("就绪", "");
-    logLine(`解析成功：${r.filename}（${fmtBytes(r.size)}）`, "i");
-  } catch (e) {
-    const msg = typeof e === "string" ? e : (e && e.message) || JSON.stringify(e);
-    el.hint.textContent = "解析失败：" + msg;
-    el.fileInfo.classList.add("hidden");
-    probed = null;
-    setBadge("解析失败", "err");
-    logLine("解析失败：" + msg, "e");
-  } finally {
-    el.probeBtn.disabled = false;
-    el.probeBtn.textContent = "解析";
-  }
 }
 
 function joinPath(dir, name) {
@@ -169,106 +87,442 @@ function joinPath(dir, name) {
   return dir.replace(/[\\/]+$/, "") + sep + name;
 }
 
-el.probeBtn.addEventListener("click", doProbe);
-$("startBtn").addEventListener("click", startDownload);
-el.url.addEventListener("keydown", (e) => { if (e.key === "Enter") doProbe(); });
-el.url.addEventListener("input", () => {
-  if (probed) { probed = null; el.fileInfo.classList.add("hidden"); }
+function setStatus(text, state) {
+  el.engineStatus.textContent = text;
+  el.engineStatus.dataset.state = state || "idle";
+}
+
+function logLine(msg, level) {
+  const row = document.createElement("div");
+  if (level) row.className = `log-${level}`;
+  const t = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  row.textContent = `[${t}] ${msg}`;
+  el.log.appendChild(row);
+  el.log.scrollTop = el.log.scrollHeight;
+  while (el.log.children.length > 120) {
+    el.log.removeChild(el.log.firstChild);
+  }
+}
+
+/* ---------- 主题切换 ---------- */
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  el.themeDarkBtn.setAttribute("aria-pressed", String(theme === "dark"));
+  el.themeLightBtn.setAttribute("aria-pressed", String(theme === "light"));
+  try { localStorage.setItem("olink_theme", theme); } catch (_) {}
+  drawSpark();
+}
+
+el.themeDarkBtn.addEventListener("click", () => setTheme("dark"));
+el.themeLightBtn.addEventListener("click", () => setTheme("light"));
+
+/* ---------- 并发与分段控制 ---------- */
+function syncConns(val) {
+  const v = Math.max(1, Math.min(64, Number.isNaN(val) ? 24 : Math.round(val)));
+  el.conns.value = v;
+  el.connsNum.value = v;
+  el.conns.style.setProperty("--pct", `${((v - 1) / 63) * 100}%`);
+  const estMiB = (v * 400) / 1024;
+  el.speedEst.textContent = `按单连接限速 400 KiB/s 估算，理论峰值约 ${estMiB.toFixed(1)} MiB/s`;
+  if (!running) {
+    el.stConns.textContent = `0 / ${v}`;
+  }
+  el.connPresets.querySelectorAll("button").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(Number(btn.dataset.conns) === v));
+  });
+}
+
+el.conns.addEventListener("input", () => syncConns(Number(el.conns.value)));
+el.connsNum.addEventListener("input", () => syncConns(Number(el.connsNum.value)));
+el.connPresets.addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-conns]");
+  if (!btn || running) return;
+  syncConns(Number(btn.dataset.conns));
 });
+
+el.chunkGroup.addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-chunk]");
+  if (!btn || running) return;
+  selectedChunk = Number(btn.dataset.chunk);
+  el.chunkGroup.querySelectorAll("button").forEach((b) => {
+    b.setAttribute("aria-pressed", String(b === btn));
+  });
+});
+
+/* ---------- 监控视图切换 ---------- */
+function setVizView(view) {
+  el.vizTabs.querySelectorAll("button").forEach((b) => {
+    b.setAttribute("aria-pressed", String(b.dataset.view === view));
+  });
+  if (view === "curve") {
+    el.spark.classList.remove("hidden");
+    el.lanesGrid.classList.add("hidden");
+    el.curveLegend.classList.remove("hidden");
+    drawSpark();
+  } else {
+    el.spark.classList.add("hidden");
+    el.lanesGrid.classList.remove("hidden");
+    el.curveLegend.classList.add("hidden");
+    renderLanes();
+  }
+}
+
+el.vizTabs.addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-view]");
+  if (!btn) return;
+  setVizView(btn.dataset.view);
+});
+
+/* ---------- 吞吐曲线 ---------- */
+function drawSpark() {
+  const cv = el.spark;
+  if (cv.classList.contains("hidden")) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth || 520;
+  const h = cv.clientHeight || 120;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const styles = getComputedStyle(document.documentElement);
+  const accent = styles.getPropertyValue("--accent").trim() || "#ff6b2b";
+  const gridColor = styles.getPropertyValue("--canvas-grid").trim() || "rgba(255,255,255,0.06)";
+  const baselineColor = styles.getPropertyValue("--baseline-line").trim() || "rgba(150,158,169,0.55)";
+  const muted = styles.getPropertyValue("--text-muted").trim() || "#969ea9";
+
+  const padX = 8;
+  const padY = 14;
+  const plotW = w - padX * 2;
+  const plotH = h - padY * 2;
+
+  ctx.strokeStyle = gridColor;
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 3; i++) {
+    const y = Math.round(padY + (plotH * i) / 3) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(padX, y);
+    ctx.lineTo(w - padX, y);
+    ctx.stroke();
+  }
+
+  if (samples.length < 2) {
+    ctx.fillStyle = muted;
+    ctx.font = '13px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.textAlign = "center";
+    ctx.fillText("启动下载后显示实时聚合吞吐曲线", w / 2, h / 2 + 4);
+    ctx.textAlign = "left";
+    return;
+  }
+
+  const singleLimit = 400 * 1024;
+  const maxVal = Math.max(...samples, singleLimit * 2.5) * 1.15;
+
+  const baseY = padY + plotH - (singleLimit / maxVal) * plotH;
+  ctx.save();
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = baselineColor;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(padX, baseY);
+  ctx.lineTo(w - padX, baseY);
+  ctx.stroke();
+  ctx.restore();
+
+  const pts = samples.map((v, idx) => [
+    padX + (idx / (MAX_SAMPLES - 1)) * plotW,
+    padY + plotH - (v / maxVal) * plotH,
+  ]);
+
+  const grad = ctx.createLinearGradient(0, padY, 0, h - padY);
+  grad.addColorStop(0, "rgba(255, 107, 43, 0.28)");
+  grad.addColorStop(1, "rgba(255, 107, 43, 0.01)");
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], h - padY);
+  for (const [x, y] of pts) ctx.lineTo(x, y);
+  ctx.lineTo(pts[pts.length - 1][0], h - padY);
+  ctx.closePath();
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 2;
+  ctx.lineJoin = "round";
+  ctx.stroke();
+
+  const [lx, ly] = pts[pts.length - 1];
+  ctx.beginPath();
+  ctx.arc(lx, ly, 3.5, 0, Math.PI * 2);
+  ctx.fillStyle = accent;
+  ctx.fill();
+
+  const peak = Math.max(...samples);
+  ctx.fillStyle = muted;
+  ctx.font = '13px "Cascadia Mono", Consolas, monospace';
+  ctx.fillText(`峰值 ${fmtSpeed(peak)}`, padX + 2, padY - 2);
+}
+
+/* ---------- 通道矩阵 ---------- */
+function initLanes(count) {
+  lanes = Array.from({ length: count }, (_, idx) => ({
+    id: idx + 1,
+    pct: 0,
+    speed: 0,
+    state: "idle",
+  }));
+  renderLanes();
+}
+
+function updateLanesFromProgress(p, pct) {
+  const targetCount = Math.max(1, Number(el.conns.value) || 1);
+  if (lanes.length !== targetCount) {
+    initLanes(targetCount);
+  }
+  const active = Math.min(targetCount, Math.max(0, p.conns || 0));
+  const avgLaneSpeed = active > 0 ? p.speed / active : 0;
+  lanes.forEach((lane, idx) => {
+    if (idx < active && running) {
+      lane.state = "run";
+      lane.speed = avgLaneSpeed;
+      lane.pct = pct;
+    } else if (pct >= 100) {
+      lane.state = "done";
+      lane.speed = 0;
+      lane.pct = 100;
+    } else {
+      lane.state = "idle";
+      lane.speed = 0;
+    }
+  });
+  renderLanes();
+}
+
+function renderLanes() {
+  if (el.lanesGrid.classList.contains("hidden")) return;
+  if (!lanes.length) {
+    el.lanesGrid.innerHTML = `<div class="helper-note">启动任务后将按并发数展示各持久 TLS 连接的活跃状态。</div>`;
+    return;
+  }
+  el.lanesGrid.innerHTML = lanes.map((lane) => {
+    const kbs = lane.speed > 0 ? `${Math.round(lane.speed / 1024)}K` : "--";
+    return `
+      <div class="lane-item">
+        <div class="lane-top">
+          <span>#${String(lane.id).padStart(2, "0")}</span>
+          <span class="lane-speed">${kbs}</span>
+        </div>
+        <div class="lane-bar">
+          <div class="lane-fill ${lane.state}" style="width:${Math.min(100, lane.pct).toFixed(0)}%"></div>
+        </div>
+      </div>`;
+  }).join("");
+}
+
+/* ---------- 锁定 / 解锁控件 ---------- */
+function setControlsLocked(locked) {
+  el.conns.disabled = locked;
+  el.connsNum.disabled = locked;
+  el.outPath.disabled = locked;
+  el.pickDir.disabled = locked;
+  el.probeBtn.disabled = locked;
+  el.connPresets.querySelectorAll("button").forEach((b) => { b.disabled = locked; });
+  el.chunkGroup.querySelectorAll("button").forEach((b) => { b.disabled = locked; });
+}
+
+/* ---------- 解析链接 ---------- */
+async function doProbe() {
+  const url = el.url.value.trim();
+  if (!url) {
+    el.hint.textContent = "请先粘贴文件链接。";
+    return;
+  }
+  el.probeBtn.disabled = true;
+  el.probeBtn.textContent = "解析中...";
+  setStatus("解析中", "run");
+  el.hint.textContent = "正在跟随跳转并探测源站分段能力...";
+  try {
+    const r = await invoke("probe", { url, insecure: el.insecure.checked });
+    probed = r;
+    el.fileInfo.classList.remove("hidden");
+    el.fiName.textContent = r.filename;
+    el.fiSize.textContent = fmtBytes(r.size);
+    el.fiHost.textContent = r.host;
+    el.fiRange.textContent = r.ranged ? "支持分段并发" : "不支持分段 (单连接)";
+
+    const currentVal = el.outPath.value.trim();
+    const saveDir = r.save_dir || r.saveDir || defaultSaveDir;
+    const baseDir = currentVal
+      ? currentVal.replace(/[\\/][^\\/]+$/, "")
+      : saveDir;
+    el.outPath.value = joinPath(baseDir, r.filename);
+
+    el.hint.textContent = r.ranged
+      ? `解析完成：共 ${fmtBytes(r.size)}，支持多连接分段并发。`
+      : `解析完成：共 ${fmtBytes(r.size)}，源站不支持 Range，将自动回退为单连接。`;
+    setStatus("就绪", "idle");
+    logLine(`解析成功：${r.filename} (${fmtBytes(r.size)}) @ ${r.host}`, "i");
+  } catch (e) {
+    const msg = typeof e === "string" ? e : (e && e.message) || JSON.stringify(e);
+    el.hint.textContent = `解析失败：${msg}`;
+    el.fileInfo.classList.add("hidden");
+    probed = null;
+    setStatus("解析失败", "err");
+    logLine(`解析失败：${msg}`, "e");
+  } finally {
+    el.probeBtn.disabled = false;
+    el.probeBtn.textContent = "解析";
+  }
+}
 
 /* ---------- 开始 / 取消 ---------- */
 async function startDownload() {
   if (running) return;
   const url = el.url.value.trim();
-  if (!url) { el.hint.textContent = "请先粘贴文件链接。"; return; }
+  if (!url) {
+    el.hint.textContent = "请先粘贴文件链接。";
+    return;
+  }
   let out = el.outPath.value.trim();
   if (!out) {
-    if (!probed) { await doProbe(); }
+    if (!probed) await doProbe();
     out = el.outPath.value.trim();
-    if (!out) { el.hint.textContent = "请先选择保存位置。"; return; }
+    if (!out) {
+      el.hint.textContent = "请先指定保存路径。";
+      return;
+    }
   }
 
   samples = [];
   el.log.innerHTML = "";
-  el.progressCard.classList.remove("hidden");
-  el.pgTitle.textContent = "下载中";
-  el.pgPct.textContent = "0%";
-  el.barFill.style.width = "0%";
-  el.barFill.className = "bar-fill";
-  el.openBtn.classList.add("hidden");
+  running = true;
+  setControlsLocked(true);
+  el.startBtn.classList.add("hidden");
   el.cancelBtn.classList.remove("hidden");
   el.cancelBtn.disabled = false;
-  el.conns.disabled = true;
-  el.connsNum.disabled = true;
-  el.chunk.disabled = true;
-  running = true;
-  setBadge("下载中", "run");
+  el.openBtn.classList.add("hidden");
+
+  el.pgTitle.textContent = "正在连接源站";
+  el.pgSub.textContent = "正在初始化持久 TLS 连接池与分段调度器";
+  el.pgPct.textContent = "0.0%";
+  el.pgPct.dataset.state = "run";
+  el.barFill.style.width = "0%";
+  el.barFill.dataset.state = "run";
+  el.progressBar.setAttribute("aria-valuenow", "0");
+  setStatus("下载中", "run");
+  initLanes(probed && !probed.ranged ? 1 : Number(el.conns.value));
   drawSpark();
 
   try {
     await invoke("start", {
       url,
       outPath: out,
-      conns: +el.conns.value,
-      chunk: +el.chunk.value,
+      conns: Number(el.conns.value),
+      chunk: selectedChunk,
       insecure: el.insecure.checked,
       verify: el.verify.checked,
     });
     logLine("任务已启动", "i");
-    startBtnState(true);
   } catch (e) {
     const msg = typeof e === "string" ? e : (e && e.message) || String(e);
-    logLine("启动失败：" + msg, "e");
+    logLine(`启动失败：${msg}`, "e");
     el.pgTitle.textContent = "启动失败";
-    setBadge("失败", "err");
+    el.pgSub.textContent = msg;
+    el.pgPct.dataset.state = "err";
+    el.barFill.dataset.state = "err";
+    setStatus("失败", "err");
     endTask(false);
   }
 }
 
-function startBtnState() {
-  el.cancelBtn.disabled = false;
-}
-
 function endTask(ok) {
   running = false;
-  el.conns.disabled = false;
-  el.connsNum.disabled = false;
-  el.chunk.disabled = false;
+  setControlsLocked(false);
+  el.startBtn.classList.remove("hidden");
   el.cancelBtn.classList.add("hidden");
-  el.openBtn.classList.remove("hidden");
+  el.cancelBtn.disabled = false;
+  if (ok) {
+    el.openBtn.classList.remove("hidden");
+  }
 }
+
+el.probeBtn.addEventListener("click", doProbe);
+el.startBtn.addEventListener("click", startDownload);
+el.cancelBtn.addEventListener("click", async () => {
+  el.cancelBtn.disabled = true;
+  el.pgTitle.textContent = "正在取消...";
+  try { await invoke("cancel"); } catch (_) {}
+});
 
 el.openBtn.addEventListener("click", () => {
   const p = el.outPath.value.trim();
   if (p) invoke("reveal", { path: p }).catch(() => {});
 });
 
-el.cancelBtn.addEventListener("click", async () => {
-  el.cancelBtn.disabled = true;
-  el.pgTitle.textContent = "正在取消…";
-  try { await invoke("cancel"); } catch (_) {}
+el.pickDir.addEventListener("click", async () => {
+  try {
+    const dir = await invoke("open_dir");
+    if (dir) {
+      defaultSaveDir = dir;
+      const fname = probed ? probed.filename : "";
+      el.outPath.value = fname ? joinPath(dir, fname) : dir;
+      logLine(`已重置为默认下载目录：${dir}`, "i");
+    }
+  } catch (_) {}
 });
 
-/* ---------- 事件 ---------- */
+el.clearLogBtn.addEventListener("click", () => {
+  el.log.innerHTML = "";
+});
+
+el.url.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !running) doProbe();
+});
+
+el.url.addEventListener("input", () => {
+  if (probed) {
+    probed = null;
+    el.fileInfo.classList.add("hidden");
+  }
+});
+
+/* ---------- Tauri 事件监听 ---------- */
+listen("dl://started", (ev) => {
+  const d = ev.payload;
+  logLine(`文件：${d.filename} (${fmtBytes(d.size)})`, "i");
+  logLine(d.ranged ? "服务器支持分段，启用并发下载" : "服务器不支持分段，使用单连接", "i");
+  initLanes(d.ranged ? Number(el.conns.value) : 1);
+});
+
 listen("dl://progress", (ev) => {
   const p = ev.payload;
-  const pct = p.total > 0 ? (p.downloaded / p.total) * 100 : 0;
-  el.pgPct.textContent = pct.toFixed(pct >= 100 ? 0 : 2) + "%";
-  el.barFill.style.width = Math.min(100, pct) + "%";
+  const pct = p.total > 0 ? Math.min(100, (p.downloaded / p.total) * 100) : 0;
+  el.pgPct.textContent = `${pct >= 100 ? "100" : pct.toFixed(1)}%`;
+  el.barFill.style.width = `${pct}%`;
+  el.progressBar.setAttribute("aria-valuenow", pct.toFixed(1));
   el.stBytes.textContent = `${fmtBytes(p.downloaded)} / ${fmtBytes(p.total)}`;
   el.stSpeed.textContent = fmtSpeed(p.speed);
   el.stEta.textContent = fmtEta(p.eta);
-  el.stConns.textContent = p.conns;
-  el.stErr.textContent = p.errors;
+  el.stConns.textContent = `${p.conns} / ${Number(el.conns.value)}`;
+  el.stErr.textContent = String(p.errors);
 
   if (p.state && p.state.startsWith("verifying")) {
-    el.pgTitle.textContent = "正在抽样校验…";
+    el.pgTitle.textContent = "正在抽样校验";
+    el.pgSub.textContent = "随机回读本地已下载区块并与源站比对完整性";
   } else if (p.state === "finishing") {
-    el.pgTitle.textContent = "正在收尾…";
+    el.pgTitle.textContent = "正在收尾";
+    el.pgSub.textContent = "正在合并状态文件并清理 .olinkstate";
   } else if (p.state === "cancelled") {
-    el.pgTitle.textContent = "已取消";
+    el.pgTitle.textContent = "已取消 (保留断点)";
+    el.pgSub.textContent = "再次点击开始下载可从断点继续";
   } else if (running) {
-    el.pgTitle.textContent = "下载中";
+    el.pgTitle.textContent = "并发下载中";
+    const ratio = p.speed > 0 ? (p.speed / (400 * 1024)).toFixed(1) : "0.0";
+    el.pgSub.textContent = `当前聚合速度约为单连接限速的 ${ratio} 倍`;
   }
 
   if (p.speed > 0) {
@@ -276,38 +530,42 @@ listen("dl://progress", (ev) => {
     if (samples.length > MAX_SAMPLES) samples.shift();
     drawSpark();
   }
-});
-
-listen("dl://started", (ev) => {
-  const d = ev.payload;
-  logLine(`文件：${d.filename}（${fmtBytes(d.size)}）`, "i");
-  logLine(d.ranged ? "服务器支持分段，启用并发下载" : "服务器不支持分段，使用单连接", "i");
+  updateLanesFromProgress(p, pct);
 });
 
 listen("dl://finished", (ev) => {
   const f = ev.payload;
-  const ok = f.ok;
-  el.barFill.className = "bar-fill " + (ok ? "done" : "err");
+  const ok = Boolean(f.ok);
+  el.barFill.dataset.state = ok ? "ok" : "err";
+  el.pgPct.dataset.state = ok ? "ok" : "err";
   el.pgTitle.textContent = ok ? "下载完成" : "未完成";
-  setBadge(ok ? "完成" : "失败", ok ? "ok" : "err");
+  setStatus(ok ? "已完成" : "失败", ok ? "ok" : "err");
   if (ok) {
     el.pgPct.textContent = "100%";
     el.barFill.style.width = "100%";
+    el.progressBar.setAttribute("aria-valuenow", "100");
+    el.pgSub.textContent = `总耗时 ${fmtEta(f.elapsed)} · 平均速度 ${fmtSpeed(f.avg_speed)}`;
+    lanes.forEach((l) => { l.pct = 100; l.speed = 0; l.state = "done"; });
+    renderLanes();
     logLine(`完成，用时 ${fmtEta(f.elapsed)}，平均 ${fmtSpeed(f.avg_speed)}`, "s");
     logLine(`保存到 ${f.path}`, "s");
   } else {
-    logLine(f.message, "e");
+    el.pgSub.textContent = f.message || "任务未完成";
+    lanes.forEach((l) => { l.speed = 0; l.state = "idle"; });
+    renderLanes();
+    logLine(f.message || "任务未完成", "e");
     if (f.errors && f.errors.length) {
-      f.errors.slice(0, 6).forEach((m) => logLine("  " + m, "e"));
+      f.errors.slice(0, 6).forEach((m) => logLine(`  ${m}`, "e"));
     }
   }
   endTask(ok);
 });
 
-/* ---------- 拖放链接 ---------- */
+/* ---------- 拖放与粘贴自动解析 ---------- */
 window.addEventListener("dragover", (e) => e.preventDefault());
 window.addEventListener("drop", (e) => {
   e.preventDefault();
+  if (running) return;
   const text = e.dataTransfer?.getData("text");
   if (text && /^https?:\/\//i.test(text.trim())) {
     el.url.value = text.trim();
@@ -315,14 +573,23 @@ window.addEventListener("drop", (e) => {
   }
 });
 
-/* ---------- 粘贴自动解析 ---------- */
 el.url.addEventListener("paste", () => {
   setTimeout(() => {
     const v = el.url.value.trim();
-    if (/^https?:\/\//i.test(v)) doProbe();
+    if (/^https?:\/\//i.test(v) && !running) doProbe();
   }, 60);
 });
 
+/* ---------- 初始化 ---------- */
 window.addEventListener("resize", drawSpark);
-invoke("open_dir").then((d) => { if (!el.outPath.value) el.outPath.placeholder = d; }).catch(() => {});
+try {
+  const savedTheme = localStorage.getItem("olink_theme");
+  if (savedTheme === "light" || savedTheme === "dark") setTheme(savedTheme);
+} catch (_) {}
+
+syncConns(24);
+invoke("open_dir").then((d) => {
+  defaultSaveDir = d || "";
+  if (!el.outPath.value && d) el.outPath.placeholder = d;
+}).catch(() => {});
 drawSpark();
