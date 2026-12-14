@@ -1,7 +1,7 @@
 //! 轻量 HTTP/1.1 客户端：TLS 走 rustls，默认校验证书、
 //! 手动跟随 3xx、Range 请求与 keep-alive 复用。
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -128,6 +128,18 @@ pub struct HttpClient {
     pub interrupt: Arc<Interrupt>,
 }
 
+#[derive(Debug)]
+pub(crate) enum ConnectError {
+    Transient(String),
+    Fatal(String),
+}
+
+impl From<String> for ConnectError {
+    fn from(message: String) -> Self {
+        Self::Fatal(message)
+    }
+}
+
 pub struct Stream {
     transport: Transport,
     _interrupt_handle: Arc<TcpStream>,
@@ -141,7 +153,7 @@ struct ReadySocket {
     events: mio::Events,
     interrupt: Arc<Interrupt>,
     timeout: Duration,
-    header_started: Option<std::time::Instant>,
+    phase_started: Option<std::time::Instant>,
 }
 
 impl ReadySocket {
@@ -164,7 +176,7 @@ impl ReadySocket {
             events: mio::Events::with_capacity(4),
             interrupt,
             timeout,
-            header_started: None,
+            phase_started: None,
         })
     }
 
@@ -173,9 +185,8 @@ impl ReadySocket {
         &mut self,
         mut attempt: impl FnMut(&mut mio::net::TcpStream) -> std::io::Result<usize>,
     ) -> std::io::Result<usize> {
-        use std::io::ErrorKind;
-        // 响应头共用总时限；握手、正文和请求写入按单次 I/O 空闲时间计。
-        let start = self.header_started.unwrap_or_else(std::time::Instant::now);
+        // TCP + 握手共用连接总时限；响应头有独立总时限，正文按单次 I/O 计。
+        let start = self.phase_started.unwrap_or_else(std::time::Instant::now);
         loop {
             if self.interrupt.stopped.load(Ordering::Acquire) {
                 return Err(ErrorKind::ConnectionAborted.into());
@@ -280,22 +291,58 @@ impl HttpClient {
     }
 
     pub fn connect(&self, url: &Url) -> Result<Stream, String> {
+        self.open(url, None).map_err(|e| match e {
+            ConnectError::Transient(message) | ConnectError::Fatal(message) => message,
+        })
+    }
+
+    pub(crate) fn connect_range(&self, url: &Url, attempt: usize) -> Result<Stream, ConnectError> {
+        self.open(url, Some(attempt))
+    }
+
+    fn open(&self, url: &Url, range_attempt: Option<usize>) -> Result<Stream, ConnectError> {
         self.interrupt.check()?;
-        let host = url.host().ok_or("链接缺少主机名")?;
-        let host = match host {
+        let host = match url.host().ok_or_else(|| "链接缺少主机名".to_string())? {
             url::Host::Domain(s) => s.to_string(),
             url::Host::Ipv4(v) => v.to_string(),
             url::Host::Ipv6(v) => v.to_string(),
         };
-        let port = url.port_or_known_default().ok_or("链接缺少端口")?;
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| "链接缺少端口".to_string())?;
         let addrs = (host.as_str(), port)
             .to_socket_addrs()
-            .map_err(|e| format!("解析主机名失败: {e}"))?;
-        let deadline = std::time::Instant::now() + self.timeout;
+            .map_err(|e| ConnectError::Transient(format!("解析主机名失败: {e}")))?
+            .collect::<Vec<_>>();
+        let name = match url.scheme() {
+            "https" => Some(ServerName::try_from(host).map_err(|_| "无效主机名".to_string())?),
+            "http" => None,
+            _ => return Err(ConnectError::Fatal("不支持的链接协议".into())),
+        };
+        self.connect_resolved(name, addrs, range_attempt)
+    }
+
+    fn connect_resolved(
+        &self,
+        name: Option<ServerName<'static>>,
+        mut addrs: Vec<std::net::SocketAddr>,
+        range_attempt: Option<usize>,
+    ) -> Result<Stream, ConnectError> {
+        // 分段有自己的三次尝试预算，换一个解析地址起步，不叠加内部重试。
+        if let (Some(_), Some(attempt)) = (&name, range_attempt) {
+            let len = addrs.len();
+            if len > 1 {
+                addrs.rotate_left(attempt % len);
+            }
+        }
+        let start = std::time::Instant::now();
         let mut last = "地址列表为空".to_string();
-        for addr in addrs {
+        let mut retry_handshake = range_attempt.is_none();
+        let mut retry_addr = None;
+        let mut addrs = addrs.into_iter();
+        while let Some(addr) = addrs.next().or_else(|| retry_addr.take()) {
             self.interrupt.check()?;
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let remaining = self.timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 break;
             }
@@ -308,23 +355,50 @@ impl HttpClient {
             };
             let _ = sock.set_nodelay(true);
             let handle = self.interrupt.register(&sock)?;
-            let sock = ReadySocket::new(sock, self.interrupt.clone(), self.timeout)
+            let mut sock = ReadySocket::new(sock, self.interrupt.clone(), self.timeout)
                 .map_err(|e| format!("无法设置连接等待：{e}"))?;
-            if url.scheme() == "http" {
+            let Some(name) = &name else {
                 return Ok(Stream {
                     transport: Transport::Plain(sock),
                     _interrupt_handle: handle,
                 });
-            }
-            let name = ServerName::try_from(host).map_err(|_| "无效主机名")?;
-            let conn = ClientConnection::new(self.config.clone(), name)
+            };
+            // rustls 默认延迟到首次写入才握手。先完成握手，才能在尚未发送 HTTP
+            // 请求时安全地换连接；校验证书、协议协商等失败均直接返回。
+            let mut conn = ClientConnection::new(self.config.clone(), name.clone())
                 .map_err(|e| format!("TLS 初始化失败: {e}"))?;
+            sock.phase_started = Some(start);
+            let result = conn.complete_io(&mut sock);
+            sock.phase_started = None;
+            self.interrupt.check()?;
+            if let Err(error) = result {
+                let message = format!("TLS 握手失败：{error}");
+                match error.kind() {
+                    ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe => {
+                        if !retry_handshake {
+                            return Err(ConnectError::Transient(message));
+                        }
+                    }
+                    ErrorKind::TimedOut => return Err(ConnectError::Transient(message)),
+                    _ => return Err(ConnectError::Fatal(message)),
+                }
+                retry_handshake = false;
+                last = message;
+                // 优先同一域名的下一个地址；没有其他可达地址时只重连一次。
+                retry_addr = Some(addr);
+                continue;
+            }
+            if conn.is_handshaking() {
+                return Err(ConnectError::Fatal("TLS 握手未完成".into()));
+            }
             return Ok(Stream {
                 transport: Transport::Tls(Box::new(StreamOwned::new(conn, sock))),
                 _interrupt_handle: handle,
             });
         }
-        Err(format!("无法连接服务器：{last}"))
+        Err(ConnectError::Transient(format!("无法连接服务器：{last}")))
     }
 
     pub fn request(
@@ -360,7 +434,7 @@ impl HttpClient {
         let header_end;
         let mut scan = 0;
         let started = std::time::Instant::now();
-        stream.socket().header_started = Some(started);
+        stream.socket().phase_started = Some(started);
         loop {
             self.interrupt.check()?;
             if let Some(pos) = find_subslice(&buf[scan..], b"\r\n\r\n") {
@@ -387,7 +461,7 @@ impl HttpClient {
             }
         }
 
-        stream.socket().header_started = None;
+        stream.socket().phase_started = None;
         self.interrupt.check()?;
         let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
         let rest = buf[header_end + 4..].to_vec();
@@ -395,7 +469,8 @@ impl HttpClient {
         let status_line = lines.next().unwrap_or("");
 
         let mut words = status_line.split_ascii_whitespace();
-        if !matches!(words.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+        let version = words.next();
+        if !matches!(version, Some("HTTP/1.0" | "HTTP/1.1")) {
             return Err("不支持的 HTTP 版本".into());
         }
         let status = words
@@ -407,6 +482,9 @@ impl HttpClient {
         for line in lines {
             let (k, v) = line.split_once(':').ok_or("响应头格式不正确")?;
             let k = k.trim().to_ascii_lowercase();
+            if k == "transfer-encoding" && version == Some("HTTP/1.0") {
+                return Err("HTTP/1.0 不支持传输编码".into());
+            }
             if matches!(
                 k.as_str(),
                 "content-length"
@@ -443,6 +521,70 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::thread;
+
+    // 只接收真实的 ClientHello，不发送证书或 HTTP 数据。
+    fn pending_handshake(listener: &TcpListener) -> TcpStream {
+        let start = std::time::Instant::now();
+        let mut peer = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e)
+                    if e.kind() == ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(2) =>
+                {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("未收到 TLS 连接：{e}"),
+            }
+        };
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut hello = rustls::server::Acceptor::default();
+        while hello.accept().unwrap().is_none() {
+            assert_ne!(hello.read_tls(&mut peer).unwrap(), 0);
+        }
+        peer
+    }
+
+    #[test]
+    fn handshake_eof_is_identified_and_retries_are_bounded() {
+        // 独立连接只补一次，分段连接由外层统一计数，两者不能叠加。
+        for (range_attempt, count) in [(None, 2), (Some(0), 1)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url =
+                Url::parse(&format!("https://{}/test", listener.local_addr().unwrap())).unwrap();
+            let worker =
+                thread::spawn(move || HttpClient::new(false, 5).open(&url, range_attempt).err());
+            for _ in 0..count {
+                pending_handshake(&listener)
+                    .shutdown(Shutdown::Write)
+                    .unwrap();
+            }
+            assert!(
+                matches!(worker.join().unwrap(), Some(ConnectError::Transient(e)) if e.contains("TLS 握手失败"))
+            );
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
+    }
+
+    #[test]
+    fn cancelling_a_pending_handshake_never_reconnects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = Url::parse(&format!("https://{}/test", listener.local_addr().unwrap())).unwrap();
+        let client = HttpClient::new(false, 25);
+        let interrupt = client.interrupt.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || tx.send(client.connect(&url).is_err()).unwrap());
+        let peer = pending_handshake(&listener);
+        interrupt.stop();
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(peer);
+        worker.join().unwrap();
+        assert_eq!(result, Ok(true));
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
 
     #[test]
     fn header_wait_observes_stop_even_without_socket_shutdown() {

@@ -1,5 +1,6 @@
 //! Tauri 命令层：探测链接、启动下载、取消、打开文件夹。
 
+mod chunked;
 #[cfg(test)]
 mod download_tests;
 mod engine;
@@ -19,7 +20,7 @@ use tauri::{AppHandle, Emitter, State};
 #[derive(Serialize, Clone)]
 pub struct ProbeResult {
     filename: String,
-    size: u64,
+    size: Option<u64>,
     ranged: bool,
     host: String,
     save_dir: String,

@@ -535,3 +535,168 @@ fn fragmented_headers_preserve_buffered_bytes_and_wait_for_the_body() {
     assert_eq!(&bytes, b"abcd");
     server.join().unwrap();
 }
+
+fn chunked(body: &str) -> String {
+    response("200 OK\r\nTransfer-Encoding: Chunked", body)
+}
+
+#[test]
+fn chunked_stream_publishes_decoded_bytes_and_restarts_instead_of_resuming() {
+    let complete = chunked("1;part=1\r\nx\r\n2\r\nyz\r\n0\r\nX-Note: done\r\n\r\n");
+    let f = Fixture::new(vec![
+        complete.clone(),
+        chunked("5\r\nfirst\r\n"),
+        complete.clone(),
+        complete,
+    ]);
+    let first = f.job(true);
+    assert!(!first.src.info.ranged && first.src.info.size.is_none());
+    assert_eq!(first.src.info.direct_host, "127.0.0.1");
+    assert!(!first.run(|_| {}).ok);
+    assert!(!std::path::Path::new(&f.path).exists());
+    assert_eq!(fs::read(f.partial()).unwrap(), b"first");
+    let mut last = None;
+    let done = f.job(true).run(|p| last = Some((p.total, p.downloaded)));
+    assert!(done.ok, "{}", done.message);
+    assert_eq!(last, Some((Some(3), 3)));
+    assert!(!done.message.contains("校验通过") && !done.message.contains("已核对长度"));
+    assert_eq!(fs::read(&f.path).unwrap(), b"xyz");
+    let requests = f.end();
+    for i in [1, 3] {
+        assert!(!requests[i].contains("\r\nRange:"));
+    }
+}
+
+#[test]
+fn chunked_range_and_verification_still_require_exact_decoded_length() {
+    let header = "206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-3/4\r\nTransfer-Encoding: chunked";
+    let data = response(header, "4\r\nabcd\r\n0\r\n\r\n");
+    let response_header = "206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/4\r\nTransfer-Encoding: chunked";
+    let invalid = Fixture::new(vec![response(response_header, "2\r\nab\r\n0\r\n\r\n")]);
+    assert!(Source::new(&invalid.url, HttpClient::new(false, 5)).is_err());
+    invalid.end();
+    let f = Fixture::new(vec![
+        response(response_header, "1\r\na\r\n0\r\n\r\n"),
+        data.clone(),
+        data,
+    ]);
+    let done = f.job(true).run(|_| {});
+    assert!(
+        done.ok && done.message.contains("校验通过"),
+        "{}",
+        done.message
+    );
+    assert_eq!(fs::read(&f.path).unwrap(), b"abcd");
+    f.end();
+    for encoded in [
+        "3\r\nabc\r\n0\r\n\r\n",
+        "5\r\nabcde\r\n0\r\n\r\n",
+        "4\r\nabcd\r\n0\r\n",
+    ] {
+        let f = Fixture::new(vec![probe(), response(header, encoded)]);
+        assert!(!f.job(false).run(|_| {}).ok);
+        assert!(!std::path::Path::new(&f.path).exists());
+        f.end();
+    }
+}
+
+#[test]
+fn chunked_requires_complete_framing_and_rejects_unsupported_codings() {
+    let body = "1\r\na\r\n0\r\n\r\n";
+    for reply in [
+        chunked("0\r\n\r\n"),
+        chunked("4\r\nab"),
+        chunked("1\r\na\r\n0\r\nX-Note: incomplete\r\n"),
+        response(
+            "200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked",
+            body,
+        ),
+        response(
+            "200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked",
+            body,
+        ),
+        response("200 OK\r\nTransfer-Encoding: gzip, chunked", body),
+    ] {
+        let f = Fixture::new(vec![chunked(body), reply]);
+        let result = f.job(false).run(|_| {});
+        assert!(!result.ok && !result.cancelled);
+        assert!(!std::path::Path::new(&f.path).exists());
+        f.end();
+    }
+}
+
+#[test]
+fn chunked_finishes_at_terminator_without_waiting_for_connection_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/d/public.txt", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut p, _) = read_request(&listener);
+        p.write_all(chunked("1\r\na\r\n0\r\n\r\n").as_bytes())
+            .unwrap();
+        drop(p);
+        let (mut s, _) = read_request(&listener);
+        s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n")
+            .unwrap();
+        s.write_all(b"1\r\nb\r\n0\r\n\r\n").unwrap();
+        assert_peer_closed(s);
+    });
+    let path = test_path();
+    let job = Engine {
+        src: Source::new(&url, HttpClient::new(false, 5)).unwrap(),
+        out_path: path.clone(),
+        conns: 2,
+        chunk: 0,
+        verify: true,
+        control: Arc::default(),
+    };
+    let mut unknown = false;
+    let done = job.run(|p| {
+        if p.state == "downloading" {
+            assert!(p.total.is_none() && p.eta == 0.0);
+            unknown = true;
+        }
+    });
+    server.join().unwrap();
+    assert!(done.ok && unknown, "{}", done.message);
+    assert_eq!(fs::read(&path).unwrap(), b"ab");
+    fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+}
+
+#[test]
+fn chunked_cancellation_while_waiting_for_terminator_does_not_publish() {
+    use std::sync::mpsc;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/d/cancel", listener.local_addr().unwrap());
+    let (ready, rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut p, _) = read_request(&listener);
+        p.write_all(chunked("1\r\nx\r\n0\r\n\r\n").as_bytes())
+            .unwrap();
+        drop(p);
+        let (mut s, _) = read_request(&listener);
+        s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+            .unwrap();
+        ready.send(()).unwrap();
+        assert_peer_closed(s);
+    });
+    let path = test_path();
+    let control = Arc::new(Control::default());
+    let job = Engine {
+        src: Source::new(&url, HttpClient::new(false, 25)).unwrap(),
+        out_path: path.clone(),
+        conns: 1,
+        chunk: 0,
+        verify: false,
+        control: control.clone(),
+    };
+    let (tx, done) = mpsc::channel();
+    let worker = thread::spawn(move || tx.send(job.run(|_| {})).unwrap());
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(control.cancel());
+    let outcome = done.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(outcome.cancelled && !outcome.ok);
+    worker.join().unwrap();
+    server.join().unwrap();
+    assert!(!std::path::Path::new(&path).exists());
+    fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+}

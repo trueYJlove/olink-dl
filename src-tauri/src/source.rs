@@ -1,12 +1,14 @@
 //! 直链解析。分段传输须绑定强 ETag；URL、查询参数和 ETag 不写入断点或错误信息。
 
 use crate::net::{HttpClient, Response};
+use std::io::Read;
 use std::sync::Mutex;
 use url::Url;
 
 pub struct Info {
     pub filename: String,
-    pub size: u64,
+    /// None 仅表示源站使用分块传输且未声明解码后的总长度。
+    pub size: Option<u64>,
     pub ranged: bool,
     pub direct_host: String,
     pub etag: Option<String>,
@@ -79,19 +81,27 @@ fn strong_tag(tag: &str) -> bool {
             .all(|&b| matches!(b, 0x21 | 0x23..=0x7e))
 }
 
-fn body_length(resp: &Response) -> Result<u64, String> {
+fn body_length(resp: &Response) -> Result<Option<u64>, String> {
     if resp
         .header("content-type")
         .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"))
     {
         return Err("返回网页而非文件".into());
     }
-    if resp.header("transfer-encoding").is_some()
-        || resp
-            .header("content-encoding")
-            .is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
+    if resp
+        .header("content-encoding")
+        .is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
     {
-        return Err("暂不支持分块传输或压缩编码".into());
+        return Err("暂不支持压缩编码".into());
+    }
+    if let Some(coding) = resp.header("transfer-encoding") {
+        if resp.header("content-length").is_some() {
+            return Err("响应同时包含传输编码和内容长度".into());
+        }
+        if !coding.eq_ignore_ascii_case("chunked") {
+            return Err("暂不支持该传输编码".into());
+        }
+        return Ok(None);
     }
     let len = resp
         .header("content-length")
@@ -100,21 +110,28 @@ fn body_length(resp: &Response) -> Result<u64, String> {
     if resp.buffered.len() as u64 > len {
         return Err("响应体超出声明长度".into());
     }
-    Ok(len)
+    Ok(Some(len))
 }
 
-fn inspect(url: &Url, resp: &Response) -> Result<Info, String> {
+fn inspect(url: &Url, resp: &mut Response) -> Result<Info, String> {
     if !matches!(resp.status, 200 | 206) {
         return Err(format!("HTTP {}", resp.status));
     }
     let len = body_length(resp)?;
     let range = resp.header("content-range");
     let size = match (resp.status, range.and_then(content_range)) {
-        (206, Some((0, 0, total))) if len == 1 => total,
+        (206, Some((0, 0, total))) if len.is_none_or(|n| n == 1) => {
+            // 分块探测没有 Content-Length；先确认完整的 1 字节响应，才启用分段。
+            if len.is_none() {
+                let input = resp.buffered.as_slice().chain(&mut resp.stream);
+                crate::chunked::decode(input, Some(1), |_, _| Ok(()))?;
+            }
+            Some(total)
+        }
         (200, None) if range.is_none() => len,
         _ => return Err("探测区间与请求不符".into()),
     };
-    if size == 0 || size > i64::MAX as u64 {
+    if size.is_some_and(|n| n == 0 || n > i64::MAX as u64) {
         return Err("文件大小无效或不支持空文件".into());
     }
     let etag = resp
@@ -132,7 +149,12 @@ fn inspect(url: &Url, resp: &Response) -> Result<Info, String> {
 }
 
 impl Info {
-    pub fn validate(&self, resp: &Response, range: Option<(u64, u64)>) -> Result<(), String> {
+    /// 返回解码后的预期长度；分块正文即使没有 Content-Length 也须核对已知区间。
+    pub fn validate(
+        &self,
+        resp: &Response,
+        range: Option<(u64, u64)>,
+    ) -> Result<Option<u64>, String> {
         let len = body_length(resp)?;
         if let Some(tag) = &self.etag {
             if resp.header("etag") != Some(tag.as_str()) {
@@ -140,17 +162,19 @@ impl Info {
             }
         }
         let header = resp.header("content-range");
-        match range {
-            Some((a, b))
-                if resp.status == 206
-                    && header.and_then(content_range) == Some((a, b, self.size))
-                    && len == b - a + 1 =>
+        let expected = match (range, self.size) {
+            (Some((a, b)), Some(total))
+                if resp.status == 206 && header.and_then(content_range) == Some((a, b, total)) =>
             {
-                Ok(())
+                Some(b - a + 1)
             }
-            None if resp.status == 200 && header.is_none() && len == self.size => Ok(()),
-            _ => Err(format!("HTTP {}：下载区间或长度与请求不符", resp.status)),
+            (None, size) if resp.status == 200 && header.is_none() => size,
+            _ => return Err(format!("HTTP {}：下载区间或长度与请求不符", resp.status)),
+        };
+        if len.is_some_and(|n| n == 0 || n > i64::MAX as u64 || expected.is_some_and(|v| n != v)) {
+            return Err("下载长度与请求不符".into());
         }
+        Ok(expected.or(len))
     }
 }
 
@@ -167,8 +191,8 @@ impl Source {
         candidates.push(original);
         let mut errors = Vec::new();
         for candidate in candidates {
-            let result = follow(&client, candidate.clone()).and_then(|(url, resp)| {
-                let mut info = inspect(&url, &resp)?;
+            let result = follow(&client, candidate.clone()).and_then(|(url, mut resp)| {
+                let mut info = inspect(&url, &mut resp)?;
                 let fallback = percent_decode(
                     candidate
                         .path()
@@ -216,8 +240,8 @@ impl Source {
         if self.direct() != *previous {
             return Ok(());
         }
-        let (next, resp) = follow(&self.client, self.original.clone())?;
-        let info = inspect(&next, &resp)?;
+        let (next, mut resp) = follow(&self.client, self.original.clone())?;
+        let info = inspect(&next, &mut resp)?;
         if !info.ranged
             || info.size != self.info.size
             || info.etag != self.info.etag

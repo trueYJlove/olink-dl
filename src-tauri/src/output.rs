@@ -126,7 +126,8 @@ impl Output {
         let mut state = State {
             version: 2,
             source: src.identity(),
-            size: info.size,
+            // 未知长度从空文件开始，单连接中断后只记实际长度，不复用任何块。
+            size: info.size.unwrap_or(0),
             validator: info
                 .etag
                 .as_ref()
@@ -167,7 +168,7 @@ impl Output {
             .file
             .lock()
             .unwrap()
-            .set_len(info.size)
+            .set_len(output.state.size)
             .map_err(|e| format!("无法预分配临时文件：{e}"));
         if let Err(e) = init.and_then(|_| output.save(!existing)) {
             if !existing {
@@ -197,6 +198,12 @@ impl Output {
         f.seek(SeekFrom::Start(offset))
             .and_then(|_| f.read_exact(buf))
             .map_err(|e| format!("校验读取失败：{e}"))
+    }
+
+    pub fn record_stream_length(&mut self, bytes: u64) -> Result<(), String> {
+        debug_assert!(self.state.validator.is_none() && self.state.blocks.is_empty());
+        self.state.size = bytes;
+        self.checkpoint()
     }
 
     pub fn checkpoint(&self) -> Result<(), String> {

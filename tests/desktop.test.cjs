@@ -280,3 +280,29 @@ test("cancel acknowledgement waits for engine termination, even with in-flight p
   await page.click("#startBtn");
   assert.deepEqual(await page.evaluate(() => calls.map(c => c.name)), ["start", "cancel", "start"]);
 });
+
+test("unknown total uses indeterminate progress and ends at the decoded size", async t => {
+  const page = await desktop(t);
+  await page.fill("#url", "https://files.invalid/stream");
+  await page.click("#probeBtn");
+  await reply(page, 0, { ...file("stream.bin"), size: null, ranged: false });
+  assert.equal(await page.textContent("#fiSize"), "大小未知");
+  await page.click("#startBtn");
+  await page.evaluate(async () => {
+    emit("started", { filename: "stream.bin", size: null, ranged: false });
+    emit("progress", { downloaded: 300, total: null, speed: 150, eta: 0, conns: 1, errors: 0 });
+    await new Promise(resolve => requestAnimationFrame(resolve));
+  });
+  assert.equal(await page.getAttribute("#progressBar", "aria-valuenow"), null);
+  assert.equal(await page.textContent("#pgPct"), "--");
+  assert.equal(await page.textContent("#stEta"), "--");
+  assert.equal(await page.textContent("#stBytes"), "300 B");
+  assert.equal(await page.textContent("#stConns"), "1 / 1");
+  await page.evaluate(() => {
+    emit("progress", { downloaded: 650, total: 650, speed: 200, eta: 0, conns: 0, errors: 0, state: "finishing" });
+    emit("finished", { ok: true, path: "D:\\stream.bin", elapsed: 3, avg_speed: 200, message: "已核对传输结束标记" });
+  });
+  assert.equal(await page.textContent("#stBytes"), "650 B");
+  assert.equal(await page.textContent("#fiSize"), "650 B");
+  assert.equal(await page.getAttribute("#progressBar", "aria-valuenow"), "100");
+});

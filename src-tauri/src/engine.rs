@@ -1,6 +1,6 @@
 //! 下载协调器：有界分段、可取消校验与最终发布。只有协调线程发送事件、更新断点。
 
-use crate::net::{Interrupt, Response, Stream};
+use crate::net::{ConnectError, Interrupt, Response, Stream};
 use crate::output::{Block, Output, Writer, MAX_BLOCKS};
 use crate::source::Source;
 use serde::Serialize;
@@ -15,7 +15,7 @@ use url::Url;
 #[derive(Serialize, Clone, Debug)]
 pub struct Progress {
     pub downloaded: u64,
-    pub total: u64,
+    pub total: Option<u64>,
     pub speed: f64,
     pub conns: u32,
     pub errors: u32,
@@ -108,7 +108,11 @@ impl Conn {
             let url = src.direct();
             let stream = match self.cached.take() {
                 Some((old, s)) if old == url => Ok(s),
-                _ => src.client.connect(&url),
+                _ => match src.client.connect_range(&url, attempt) {
+                    Ok(s) => Ok(s),
+                    Err(ConnectError::Transient(e)) => Err(e),
+                    Err(ConnectError::Fatal(e)) => return Err(e),
+                },
             };
             let result = stream.and_then(|s| {
                 src.client
@@ -141,7 +145,7 @@ impl Conn {
         let url = job.src.direct();
         let mut resp = self.range(job, a, b)?;
         let mut hash = Sha256::new();
-        read_body(&mut resp, b - a + 1, &job.control, |offset, data| {
+        read_body(&mut resp, Some(b - a + 1), &job.control, |offset, data| {
             writer.write(a + offset, data, || job.control.check())?;
             hash.update(data);
             Ok(())
@@ -164,10 +168,18 @@ impl Conn {
 // 每条连接只需一个固定窗口。按声明长度结束，不等待持久连接 EOF。
 fn read_body(
     resp: &mut Response,
-    len: u64,
+    expected: Option<u64>,
     control: &Control,
     mut consume: impl FnMut(u64, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
+    if resp.header("transfer-encoding").is_some() {
+        let input = resp.buffered.as_slice().chain(&mut resp.stream);
+        return crate::chunked::decode(input, expected, |offset, bytes| {
+            control.check()?;
+            consume(offset, bytes)
+        });
+    }
+    let len = expected.ok_or("响应缺少长度或分块结束标记")?;
     let mut read = 0;
     let mut buf = vec![0; 64 * 1024];
     let initial = std::mem::take(&mut resp.buffered);
@@ -220,7 +232,7 @@ fn plan(size: u64, chunk: u64, blocks: &[Block]) -> Result<Vec<(u64, u64)>, Stri
 
 struct Meter<'a> {
     emit: &'a mut dyn FnMut(Progress),
-    total: u64,
+    total: Option<u64>,
     retries: &'a AtomicU32,
     samples: std::collections::VecDeque<(Instant, u64)>,
     last: Instant,
@@ -248,7 +260,8 @@ impl Meter<'_> {
             conns,
             errors: self.retries.load(Ordering::Relaxed),
             eta: if speed > 0.0 {
-                self.total.saturating_sub(self.bytes) as f64 / speed
+                self.total
+                    .map_or(0.0, |n| n.saturating_sub(self.bytes) as f64 / speed)
             } else {
                 0.0
             },
@@ -317,7 +330,7 @@ impl Engine {
         validate_options(self.conns, self.chunk)?;
         self.control.check()?;
         let info = &self.src.info;
-        let size = info.size;
+        let size = info.size.unwrap_or(0);
         let chunk = if self.chunk == 0 {
             let suggested = (size / (self.conns as u64 * 3)).clamp(MIB, 16 * MIB);
             suggested / (MIB / 4) * (MIB / 4)
@@ -337,8 +350,12 @@ impl Engine {
                 "下载完成，未启用抽样校验"
             }
         } else {
-            self.stream(&output, meter)?;
-            "下载完成，已核对长度；不支持可靠分段，未做抽样校验"
+            let transfer = self.stream(&output, meter);
+            if info.size.is_none() {
+                // 取消或失败也保存实际已写长度，以便同一来源重试时安全地从头下载。
+                output.record_stream_length(meter.bytes)?;
+            }
+            transfer?
         };
         self.control.check()?;
         output.sync_before_publish()?;
@@ -349,25 +366,34 @@ impl Engine {
         Ok(message.into())
     }
 
-    fn stream(&self, output: &Output, meter: &mut Meter) -> Result<(), String> {
+    fn stream(&self, output: &Output, meter: &mut Meter) -> Result<&'static str, String> {
         self.control.check()?;
         let src = &self.src;
         let url = src.direct();
         let mut resp = src.client.request(src.client.connect(&url)?, &url, &[])?;
-        src.info.validate(&resp, None)?;
+        let expected = src.info.validate(&resp, None)?;
+        meter.total = expected;
+        if expected.is_none() {
+            meter.update(1, "downloading", true);
+        }
         let writer = output.writer();
-        read_body(&mut resp, src.info.size, &self.control, |offset, data| {
+        read_body(&mut resp, expected, &self.control, |offset, data| {
             writer.write(offset, data, || self.control.check())?;
             meter.bytes = offset + data.len() as u64;
             meter.update(1, "downloading", false);
             Ok(())
         })?;
+        meter.total = Some(meter.bytes);
         meter.update(0, "finishing", true);
-        Ok(())
+        Ok(if expected.is_none() {
+            "下载完成，已核对传输结束标记；无预告总长度，未做抽样校验"
+        } else {
+            "下载完成，已核对长度；不支持可靠分段，未做抽样校验"
+        })
     }
 
     fn ranges(&self, output: &mut Output, meter: &mut Meter, chunk: u64) -> Result<(), String> {
-        let size = self.src.info.size;
+        let size = self.src.info.size.ok_or("分段下载需要已知文件长度")?;
         let tasks = plan(size, chunk, output.blocks())?;
         meter.resumed = output.blocks().iter().map(|b| b.end - b.start + 1).sum();
         meter.bytes = meter.resumed;
@@ -447,7 +473,7 @@ impl Engine {
     }
 
     fn verify_sample(&self, output: &mut Output, meter: &mut Meter) -> Result<(), String> {
-        let size = self.src.info.size;
+        let size = self.src.info.size.ok_or("分段下载需要已知文件长度")?;
         let window = 128 * 1024;
         let n = if size <= window {
             1
@@ -471,11 +497,16 @@ impl Engine {
                 .range(self, a, b)
                 .map_err(|e| format!("抽样校验未完成：{e}"))?;
             let mut matches = true;
-            read_body(&mut resp, b - a + 1, &self.control, |offset, bytes| {
-                let begin = offset as usize;
-                matches &= &local[begin..begin + bytes.len()] == bytes;
-                Ok(())
-            })?;
+            read_body(
+                &mut resp,
+                Some(b - a + 1),
+                &self.control,
+                |offset, bytes| {
+                    let begin = offset as usize;
+                    matches &= &local[begin..begin + bytes.len()] == bytes;
+                    Ok(())
+                },
+            )?;
             if !matches {
                 output.invalidate()?;
                 return Err("抽样校验失败，已作废断点，未发布目标文件".into());

@@ -63,6 +63,7 @@ const MAX_SAMPLES = 120;
 
 /* ---------- 工具函数 ---------- */
 function fmtBytes(n) {
+  if (n == null) return "大小未知";
   if (!n || n < 0) return "0 B";
   const u = ["B", "KiB", "MiB", "GiB", "TiB"];
   let i = 0;
@@ -407,11 +408,11 @@ async function startDownload() {
   el.hint.textContent = "任务进行中，如需修改链接或参数请先取消。";
   el.pgTitle.textContent = "正在连接源站";
   el.pgSub.textContent = "正在获取文件信息";
-  el.pgPct.textContent = "0.0%";
+  el.pgPct.textContent = "--";
   el.pgPct.dataset.state = "run";
   el.barFill.style.width = "0%";
   el.barFill.dataset.state = "run";
-  el.progressBar.setAttribute("aria-valuenow", "0");
+  el.progressBar.removeAttribute("aria-valuenow");
   el.stBytes.textContent = "0 B";
   el.stSpeed.textContent = "0 B/s";
   el.stEta.textContent = "--";
@@ -505,6 +506,9 @@ function onStarted({ payload: d }) {
   if (!task) return;
   task.target = d.ranged ? Number(el.conns.value) : 1;
   task.size = d.size;
+  if (d.size == null) {
+    el.pgSub.textContent = "总长度未知，按已下载字节显示";
+  }
   if (probed) {
     el.fiSize.textContent = fmtBytes(d.size);
     el.fiRange.textContent = d.ranged ? "支持分段并发" : "单连接";
@@ -527,13 +531,20 @@ function flushProgress() {
   const p = task.pending;
   task.frame = null;
   task.pending = null;
-  const pct = p.total > 0 ? Math.min(100, (p.downloaded / p.total) * 100) : 0;
-  el.pgPct.textContent = `${pct >= 100 ? "100" : pct.toFixed(1)}%`;
-  el.barFill.style.width = `${pct}%`;
-  el.progressBar.setAttribute("aria-valuenow", pct.toFixed(1));
-  el.stBytes.textContent = `${fmtBytes(p.downloaded)} / ${fmtBytes(p.total)}`;
+  if (p.total > 0) {
+    task.size = p.total;
+    const pct = Math.min(100, (p.downloaded / p.total) * 100);
+    el.pgPct.textContent = `${pct >= 100 ? "100" : pct.toFixed(1)}%`;
+    el.barFill.style.width = `${pct}%`;
+    el.progressBar.setAttribute("aria-valuenow", pct.toFixed(1));
+    el.stBytes.textContent = `${fmtBytes(p.downloaded)} / ${fmtBytes(p.total)}`;
+  } else {
+    el.pgPct.textContent = "--";
+    el.progressBar.removeAttribute("aria-valuenow");
+    el.stBytes.textContent = fmtBytes(p.downloaded);
+  }
   el.stSpeed.textContent = fmtSpeed(p.speed);
-  el.stEta.textContent = fmtEta(p.eta);
+  el.stEta.textContent = p.total > 0 ? fmtEta(p.eta) : "--";
   showConcurrency(p.conns, task.target);
   el.stErr.textContent = String(task.errors);
 
@@ -552,7 +563,7 @@ function flushProgress() {
     el.pgSub.textContent = "正在检查下载结果";
   } else {
     el.pgTitle.textContent = task.target === 1 ? "单连接下载中" : "并发下载中";
-    el.pgSub.textContent = "实时速度为所有活跃连接的合计值";
+    el.pgSub.textContent = p.total > 0 ? "实时速度为所有活跃连接的合计值" : "总长度未知，按已下载字节显示";
     samples.push(p.speed);
     if (samples.length > MAX_SAMPLES) samples.shift();
     drawSpark();
@@ -575,7 +586,10 @@ function finishTask(f) {
     el.pgPct.textContent = "100%";
     el.barFill.style.width = "100%";
     el.progressBar.setAttribute("aria-valuenow", "100");
-    if (task.size != null) el.stBytes.textContent = fmtBytes(task.size);
+    if (task.size != null) {
+      el.stBytes.textContent = fmtBytes(task.size);
+      if (probed) el.fiSize.textContent = fmtBytes(task.size);
+    }
     el.pgSub.textContent = `${f.message} · 总耗时 ${fmtEta(f.elapsed)} · 平均速度 ${fmtSpeed(f.avg_speed)}`;
     logLine(el.pgSub.textContent, "s");
     logLine(`保存到 ${f.path}`, "s");
