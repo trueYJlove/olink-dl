@@ -34,7 +34,8 @@
           <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2 6h8" /></svg>
         </button>
         <button type="button" id="winMaxBtn" class="win-btn" title="最大化 / 还原" aria-label="最大化或还原">
-          <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1" /></svg>
+          <svg class="icon-max" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1" /></svg>
+          <svg class="icon-restore hidden" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2" y="3.8" width="6.2" height="6.2" rx="1" /><path d="M4.2 3.8V2.5a.8.8 0 0 1 .8-.8h4.5a.8.8 0 0 1 .8.8V7a.8.8 0 0 1-.8.8H8.2" /></svg>
         </button>
         <button type="button" id="winCloseBtn" class="win-btn win-close" title="关闭" aria-label="关闭窗口">
           <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" /></svg>
@@ -44,7 +45,7 @@
   </header>
 
   <div class="app-scroll">
-  <section class="command-strip" aria-label="下载链接与任务启动">
+  <section class="command-strip" id="commandStrip" aria-label="下载链接与任务启动">
     <div class="field-label">
       <label for="url">文件链接</label>
     </div>
@@ -81,20 +82,20 @@
         <label class="field-label" for="outPath">保存路径（含文件名）</label>
         <div class="path-row">
           <input id="outPath" class="text-input" type="text" spellcheck="false" />
-          <button type="button" id="pickDir" class="btn-secondary" disabled>默认目录</button>
+          <button type="button" id="pickDir" class="btn-secondary" title="重置为默认下载目录" disabled>重置默认</button>
         </div>
       </div>
 
       <div class="config-group">
         <div class="conns-header">
-          <label class="field-label" for="conns" style="margin:0;">并发连接数</label>
+          <label class="field-label" for="conns">并发连接数</label>
           <input id="connsNum" class="conns-num-input" type="number" min="1" max="64" value="24" aria-label="并发连接数数值" />
         </div>
         <input id="conns" class="range-slider" type="range" min="1" max="64" step="1" value="24" />
         <div class="segmented full" id="connPresets" role="group" aria-label="并发连接快捷档位">
           <button type="button" data-conns="8" aria-pressed="false">8</button>
           <button type="button" data-conns="16" aria-pressed="false">16</button>
-          <button type="button" data-conns="24" aria-pressed="true">24 推荐</button>
+          <button type="button" data-conns="24" aria-pressed="true" title="推荐档位：24 并发">24</button>
           <button type="button" data-conns="32" aria-pressed="false">32</button>
           <button type="button" data-conns="48" aria-pressed="false">48</button>
         </div>
@@ -123,12 +124,12 @@
             </span>
             <input type="checkbox" id="verify" class="switch-input" checked />
           </label>
-          <label class="switch-row">
+          <label class="switch-row switch-row-risk">
             <span class="switch-copy">
               <span class="switch-title">忽略证书错误</span>
               <span class="switch-desc">开启后无法确认服务器身份，存在被冒充的风险</span>
             </span>
-            <input type="checkbox" id="insecure" class="switch-input" autocomplete="off" />
+            <input type="checkbox" id="insecure" class="switch-input switch-input-risk" autocomplete="off" />
           </label>
         </div>
       </div>
@@ -140,7 +141,10 @@
           <h2 class="phase-title" id="pgTitle">等待任务</h2>
           <div class="phase-sub" id="pgSub">粘贴链接并点击开始下载，符合条件时自动续传</div>
         </div>
-        <div class="pct-display" id="pgPct" data-state="idle">0.0%</div>
+        <div class="telemetry-side">
+          <button type="button" id="openBtn" class="btn-secondary btn-reveal hidden">打开所在文件夹</button>
+          <div class="pct-display" id="pgPct" data-state="idle">0.0%</div>
+        </div>
       </div>
 
       <div class="rail" role="progressbar" aria-label="下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressBar">
@@ -179,6 +183,12 @@
           <div class="viz-legend" id="curveLegend">
             <span class="legend-item"><span class="legend-swatch"></span>聚合吞吐</span>
             <span class="legend-item"><span class="legend-swatch baseline"></span>参考线 400 KiB/s</span>
+            <span class="legend-sep" aria-hidden="true"></span>
+            <span class="legend-peak" id="sparkPeak">峰值 --</span>
+          </div>
+          <div class="viz-legend hidden" id="lanesLegend">
+            <span class="legend-item"><span class="legend-block active"></span>活跃</span>
+            <span class="legend-item"><span class="legend-block"></span>空闲</span>
           </div>
         </div>
 
@@ -193,9 +203,8 @@
 
       <div class="viz-section">
         <div class="console-head">
-          <span class="field-label" style="margin:0;">运行日志</span>
+          <span class="field-label">运行日志</span>
           <div class="console-actions">
-            <button type="button" id="openBtn" class="text-action hidden">打开所在文件夹</button>
             <button type="button" id="clearLogBtn" class="text-action">清空日志</button>
           </div>
         </div>
@@ -206,7 +215,7 @@
   </div>
 
   <footer class="footer">
-    <span>断点续传 (.olinkstate) · 签名过期自动刷新 · 持久 TLS 连接池</span>
+    <span class="footer-status" id="footerStatus">TLS 证书校验已开启 · 支持断点续传</span>
     <span id="ver">v1.0.0</span>
   </footer>
 </div>

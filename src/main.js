@@ -4,6 +4,8 @@ const { listen } = window.__TAURI__.event;
 const $ = (id) => document.getElementById(id);
 
 const el = {
+  shell: document.querySelector(".shell"),
+  commandStrip: $("commandStrip"),
   url: $("url"),
   probeBtn: $("probeBtn"),
   startBtn: $("startBtn"),
@@ -35,13 +37,16 @@ const el = {
   stConns: $("stConns"),
   stErr: $("stErr"),
   spark: $("spark"),
+  sparkPeak: $("sparkPeak"),
   lanesGrid: $("lanesGrid"),
   lanesPanel: $("lanesPanel"),
   vizTabs: $("vizTabs"),
   curveLegend: $("curveLegend"),
+  lanesLegend: $("lanesLegend"),
   openBtn: $("openBtn"),
   clearLogBtn: $("clearLogBtn"),
   log: $("log"),
+  footerStatus: $("footerStatus"),
   themeDarkBtn: $("themeDarkBtn"),
   themeLightBtn: $("themeLightBtn"),
   winMinBtn: $("winMinBtn"),
@@ -128,9 +133,21 @@ el.themeLightBtn.addEventListener("click", () => setTheme("light"));
 /* ---------- 无边框窗口控制 ---------- */
 if (window.__TAURI__ && window.__TAURI__.window && window.__TAURI__.window.getCurrentWindow) {
   const appWin = window.__TAURI__.window.getCurrentWindow();
+  const iconMax = el.winMaxBtn.querySelector(".icon-max");
+  const iconRestore = el.winMaxBtn.querySelector(".icon-restore");
+  const syncMaximized = async () => {
+    try {
+      const max = Boolean(await appWin.isMaximized?.());
+      if (el.shell) el.shell.dataset.maximized = String(max);
+      iconMax?.classList.toggle("hidden", max);
+      iconRestore?.classList.toggle("hidden", !max);
+    } catch (_) {}
+  };
   el.winMinBtn.addEventListener("click", () => appWin.minimize().catch(() => {}));
-  el.winMaxBtn.addEventListener("click", () => appWin.toggleMaximize().catch(() => {}));
+  el.winMaxBtn.addEventListener("click", () => appWin.toggleMaximize().then(syncMaximized).catch(() => {}));
   el.winCloseBtn.addEventListener("click", () => appWin.close().catch(() => {}));
+  appWin.onResized?.(syncMaximized);
+  syncMaximized();
 }
 
 /* ---------- 并发与分段控制 ---------- */
@@ -140,7 +157,7 @@ function syncConns(val) {
   el.connsNum.value = v;
   el.conns.style.setProperty("--pct", `${((v - 1) / 63) * 100}%`);
   const estMiB = (v * 400) / 1024;
-  el.speedEst.textContent = `按单连接限速 400 KiB/s 估算，理论峰值约 ${estMiB.toFixed(1)} MiB/s`;
+  el.speedEst.textContent = `按单路 400 KiB/s 估算，峰值约 ${estMiB.toFixed(1)} MiB/s${v === 24 ? "（默认推荐）" : ""}`;
   if (!task) showConcurrency(0, v);
   el.connPresets.querySelectorAll("button").forEach((btn) => {
     btn.setAttribute("aria-pressed", String(Number(btn.dataset.conns) === v));
@@ -176,11 +193,13 @@ function setVizView(view) {
     el.spark.classList.remove("hidden");
     el.lanesPanel.classList.add("hidden");
     el.curveLegend.classList.remove("hidden");
+    el.lanesLegend.classList.add("hidden");
     drawSpark();
   } else {
     el.spark.classList.add("hidden");
     el.lanesPanel.classList.remove("hidden");
     el.curveLegend.classList.add("hidden");
+    el.lanesLegend.classList.remove("hidden");
   }
 }
 
@@ -192,6 +211,9 @@ el.vizTabs.addEventListener("click", (e) => {
 
 /* ---------- 吞吐曲线 ---------- */
 function drawSpark() {
+  if (el.sparkPeak) {
+    el.sparkPeak.textContent = samples.length ? `峰值 ${fmtSpeed(Math.max(...samples))}` : "峰值 --";
+  }
   const cv = el.spark;
   if (cv.classList.contains("hidden")) return;
   const dpr = window.devicePixelRatio || 1;
@@ -210,9 +232,12 @@ function drawSpark() {
   const gridColor = styles.getPropertyValue("--canvas-grid").trim() || "rgba(255,255,255,0.06)";
   const baselineColor = styles.getPropertyValue("--baseline-line").trim() || "rgba(150,158,169,0.55)";
   const muted = styles.getPropertyValue("--text-muted").trim() || "#969ea9";
+  const fontSans = styles.getPropertyValue("--font-sans").trim() || '"Segoe UI", "Microsoft YaHei UI", sans-serif';
+  const fillTop = styles.getPropertyValue("--spark-fill-top").trim() || "rgba(255, 107, 43, 0.28)";
+  const fillBottom = styles.getPropertyValue("--spark-fill-bottom").trim() || "rgba(255, 107, 43, 0.01)";
 
   const padX = 8;
-  const padY = 14;
+  const padY = 10;
   const plotW = w - padX * 2;
   const plotH = h - padY * 2;
 
@@ -228,7 +253,7 @@ function drawSpark() {
 
   if (samples.length < 2) {
     ctx.fillStyle = muted;
-    ctx.font = '13px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.font = `13px ${fontSans}`;
     ctx.textAlign = "center";
     const note = samples.length ? `当前采样 ${fmtSpeed(samples[0])}` : "暂无吞吐采样";
     ctx.fillText(note, w / 2, h / 2 + 4);
@@ -250,14 +275,15 @@ function drawSpark() {
   ctx.stroke();
   ctx.restore();
 
+  const denom = Math.max(samples.length - 1, 1);
   const pts = samples.map((v, idx) => [
-    padX + (idx / (MAX_SAMPLES - 1)) * plotW,
+    padX + (idx / denom) * plotW,
     padY + plotH - (v / maxVal) * plotH,
   ]);
 
   const grad = ctx.createLinearGradient(0, padY, 0, h - padY);
-  grad.addColorStop(0, "rgba(255, 107, 43, 0.28)");
-  grad.addColorStop(1, "rgba(255, 107, 43, 0.01)");
+  grad.addColorStop(0, fillTop);
+  grad.addColorStop(1, fillBottom);
   ctx.beginPath();
   ctx.moveTo(pts[0][0], h - padY);
   for (const [x, y] of pts) ctx.lineTo(x, y);
@@ -278,16 +304,13 @@ function drawSpark() {
   ctx.arc(lx, ly, 3.5, 0, Math.PI * 2);
   ctx.fillStyle = accent;
   ctx.fill();
-
-  const peak = Math.max(...samples);
-  ctx.fillStyle = muted;
-  ctx.font = '13px "Cascadia Mono", Consolas, monospace';
-  ctx.fillText(`峰值 ${fmtSpeed(peak)}`, padX + 2, padY - 2);
 }
 
 /* ---------- 并发概览：后端只有活跃总数，不虚构单连接速度或进度 ---------- */
 function showConcurrency(active, total) {
   const value = `${active} / ${total}`;
+  const cols = total <= 8 ? Math.max(total, 1) : total <= 16 ? 8 : total <= 24 ? 12 : 16;
+  el.lanesGrid.style.setProperty("--lane-cols", String(cols));
   if (el.stConns.textContent === value && el.lanesGrid.childElementCount === total) return;
   el.stConns.textContent = value;
   if (el.lanesGrid.childElementCount !== total) {
@@ -320,6 +343,21 @@ function errorMessage(error) {
   return error?.message || String(error);
 }
 
+function syncOutPathTitle() {
+  el.outPath.title = el.outPath.value.trim() || el.outPath.placeholder || "";
+}
+
+function syncFooterStatus() {
+  if (!el.footerStatus) return;
+  if (el.insecure.checked) {
+    el.footerStatus.textContent = "已忽略 TLS 证书错误（存在冒充风险） · 断点续传可用";
+    el.footerStatus.dataset.warn = "true";
+  } else {
+    el.footerStatus.textContent = "TLS 证书校验已开启 · 支持断点续传";
+    delete el.footerStatus.dataset.warn;
+  }
+}
+
 /* ---------- 解析链接 ---------- */
 // 自动建议只补全空白或以分隔符结尾的目录，不靠扩展名猜测用户输入。
 function suggestOutput() {
@@ -327,6 +365,8 @@ function suggestOutput() {
   if (!probed || (value && !/[\\/]$/.test(value))) return;
   suggestionBase = value;
   el.outPath.value = joinPath(value || probed.save_dir || defaultSaveDir, probed.filename);
+  syncOutPathTitle();
+  el.outPath.scrollLeft = el.outPath.scrollWidth;
 }
 
 function invalidateProbe() {
@@ -335,6 +375,7 @@ function invalidateProbe() {
   probed = null;
   if (suggestionBase !== null) el.outPath.value = suggestionBase;
   suggestionBase = null;
+  syncOutPathTitle();
   el.fileInfo.classList.add("hidden");
   el.hint.textContent = initialHint;
   setStatus("就绪");
@@ -410,8 +451,8 @@ async function startDownload() {
   el.pgSub.textContent = "正在获取文件信息";
   el.pgPct.textContent = "--";
   el.pgPct.dataset.state = "run";
-  el.barFill.style.width = "0%";
-  el.barFill.dataset.state = "run";
+  el.barFill.style.width = "";
+  el.barFill.dataset.state = "indeterminate";
   el.progressBar.removeAttribute("aria-valuenow");
   el.stBytes.textContent = "0 B";
   el.stSpeed.textContent = "0 B/s";
@@ -482,16 +523,35 @@ el.url.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.isComposing) doProbe();
 });
 
-el.outPath.addEventListener("input", () => { suggestionBase = null; });
-el.insecure.addEventListener("change", invalidateProbe);
+el.outPath.addEventListener("input", () => {
+  suggestionBase = null;
+  syncOutPathTitle();
+});
+el.insecure.addEventListener("change", () => {
+  invalidateProbe();
+  syncFooterStatus();
+});
 el.url.addEventListener("input", (e) => {
   invalidateProbe();
   if (e.inputType === "insertFromPaste" && /^https?:\/\//i.test(el.url.value.trim())) doProbe();
 });
 
+let dragDepth = 0;
+window.addEventListener("dragenter", (e) => {
+  e.preventDefault();
+  if (task) return;
+  dragDepth++;
+  el.commandStrip?.setAttribute("data-drag", "over");
+});
 window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) el.commandStrip?.removeAttribute("data-drag");
+});
 window.addEventListener("drop", (e) => {
   e.preventDefault();
+  dragDepth = 0;
+  el.commandStrip?.removeAttribute("data-drag");
   if (task) return;
   const text = e.dataTransfer?.getData("text")?.trim();
   if (text && /^https?:\/\//i.test(text)) {
@@ -535,11 +595,14 @@ function flushProgress() {
     task.size = p.total;
     const pct = Math.min(100, (p.downloaded / p.total) * 100);
     el.pgPct.textContent = `${pct >= 100 ? "100" : pct.toFixed(1)}%`;
+    el.barFill.dataset.state = "run";
     el.barFill.style.width = `${pct}%`;
     el.progressBar.setAttribute("aria-valuenow", pct.toFixed(1));
     el.stBytes.textContent = `${fmtBytes(p.downloaded)} / ${fmtBytes(p.total)}`;
   } else {
     el.pgPct.textContent = "--";
+    el.barFill.dataset.state = "indeterminate";
+    el.barFill.style.width = "";
     el.progressBar.removeAttribute("aria-valuenow");
     el.stBytes.textContent = fmtBytes(p.downloaded);
   }
@@ -578,6 +641,9 @@ function finishTask(f) {
   }
   const state = f.ok ? "ok" : f.cancelled ? "idle" : "err";
   el.barFill.dataset.state = state;
+  if (!f.ok && task.size == null) {
+    el.barFill.style.width = "0%";
+  }
   el.pgPct.dataset.state = state;
   el.pgTitle.textContent = f.ok ? "下载完成" : f.cancelled ? "已取消" : "未完成";
   setStatus(f.ok ? "已完成" : f.cancelled ? "已取消" : "失败", state);
@@ -614,10 +680,13 @@ try {
 } catch (_) {}
 
 syncConns(24);
+syncFooterStatus();
+syncOutPathTitle();
 syncControls();
 invoke("open_dir").then((d) => {
   defaultSaveDir = d || "";
   if (d) el.outPath.placeholder = joinPath(d, "文件名");
+  syncOutPathTitle();
   syncControls();
 }).catch((e) => logLine(`无法读取默认下载目录：${errorMessage(e)}`, "e"));
 Promise.all([
